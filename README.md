@@ -13,7 +13,7 @@ Oct 21, 2026 · @Romir Zadoo
 
 ## Status
 
-Setup is complete and checked end to end on this laptop: real 720p frames → model on the NPU → the "Sepia Cam" virtual camera → read back by another process. A model-only power benchmark put inference on the NPU, which uses about a third of the iGPU's power. The blur-only sepiad works. On battery, with the full pipeline, NPU inference adds 6.19 W of package power against 10.12 W for the iGPU, so the NPU stays the default. Blur runs on the CPU for now; against the iGPU it is a near tie, to be settled with Meet running. Next: hold 30 fps and the latency budget on battery, then compare with Meet's own blur. See [ROADMAP.md](docs/ROADMAP.md#next-steps).
+Background blur is finished. sepiad runs the model on the NPU and the blur on the CPU, at about 30 fps, and writes the result to the "Sepia Cam" virtual camera. Blur comes in Standard and a lighter Portrait, with four edge levels. In a Meet call, the default model uses about 1 W more than Meet's own blur. The low-power model uses about the same as Meet's ([BENCHMARK.md](docs/BENCHMARK.md#pp-humanseg-against-the-multiclass-model-in-a-meet-call-plugged-in-oct-24-2026)). sepiad still has to be started from a terminal. Next come sepiactl and a systemd service, then a GNOME tray app with a live preview. See [ROADMAP.md](docs/ROADMAP.md#next-steps).
 
 ## Docs
 

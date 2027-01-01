@@ -20,7 +20,7 @@ One always-available virtual camera with background blur, framing and lighting t
 
 - Runs on Fedora, without a full OBS window open all day
 - **Uses less power than Meet's own blur.** This is the bar the project must clear. If sepiad costs more, it still wins on WhatsApp Web and on framing/lighting, but the core claim fails.
-- 30 fps at 720p, adding at most 2 frames (66 ms) of latency, so video stays in sync with audio
+- 30 fps at 720p, adding at most 20 ms of delay on average and one frame (33 ms) at the 95th percentile, so the picture doesn't fall noticeably behind the sound ([ARCHITECTURE.md](ARCHITECTURE.md#latency-and-lip-sync))
 
 ## Proposed solution
 
@@ -40,15 +40,17 @@ A background daemon, sepiad, reads the real webcam and runs a segmentation model
 
 ## Feature set
 
-Version 1 builds three camera effects (blur, framing, portrait light) on one shared segmentation pass per frame; voice focus comes free from EasyEffects; eye contact and creative filters are out of scope.
+Sepia builds three camera effects on one shared segmentation pass per frame: blur first, then framing and portrait light after the tray app. Voice focus comes free from EasyEffects. Eye contact and creative filters are out of scope.
 
 | Priority | Studio Effect | What it does | Linux implementation | Runs on | Difficulty |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Background blur (Standard / Portrait) | Blurs everything behind you; Portrait is a stronger blur | Segmentation mask + blend; larger kernel for Portrait; image in place of blur for replacement | Measured (mask), CPU or iGPU (blur) | Easy |
+| 1 | Background blur (Standard / Portrait) | Blurs everything behind you; Portrait is a lighter blur | Segmentation mask + blend; smaller kernel for Portrait; image in place of blur for replacement | Measured (mask), CPU or iGPU (blur) | Easy |
 | 2 | Automatic framing | Keeps you centred as you move | Person box from the mask → crop window that follows you with smoothing, then scale to 720p | Same mask, CPU (crop) | Medium |
 | 3 | Portrait light | Brightens your face in poor light | Measure brightness in the face-skin region of the mask; gamma or CLAHE there, blended into the rest | Same mask, CPU (correct) | Medium |
 | 4 | Voice focus | Removes background noise from the mic | EasyEffects with RNNoise or DeepFilterNet, outside sepiad | CPU (light) | Trivial |
 | Skip | Eye contact (Standard / Teleprompter) | Redraws eyes to look at the camera | Needs a gaze-redirection model; no good open one ready | – | Hard |
 | Skip | Creative filters | Stylised looks (illustrated, watercolour) | Style-transfer models; heavy | NPU | Hard |
+
+**Edge sharpness:** the blur's edge comes in three levels, low, medium and high, so users can choose softer or sharper edges. Low and medium cost the same, and medium is the default. High follows hair and shoulders more closely and adds about 4 ms of latency. Measured power was the same for all three ([ARCHITECTURE.md](ARCHITECTURE.md#edge-levels-and-blur-modes)).
 
 **Not a Studio Effect:** whole-image exposure, white balance and contrast come from the camera. This laptop's USB camera handles them in firmware. If needed, sepiad adds a brightness-normalisation step before inference.
