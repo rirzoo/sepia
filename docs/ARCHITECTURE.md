@@ -4,7 +4,7 @@ How sepiad and sepiactl work, and the decisions behind the design.
 
 ## How sepiad works
 
-sepiad runs a one-time setup, then a loop that runs on every frame. Inference runs on the device chosen by `--infer`; blur and blend run on the CPU or the iGPU, chosen by `--post`. By default inference runs on the NPU, chosen by measurement ([Inference on the NPU](#inference-on-the-npu)), and blur and blend run on the CPU for now ([Blur and blend on the CPU, provisionally](#blur-and-blend-on-the-cpu-provisionally)).
+sepiad runs a one-time setup, then a loop that runs on every frame. Inference runs on the device chosen by `--infer`; blur and blend run on the CPU or the iGPU, chosen by `--post`. By default inference runs on the NPU, chosen by measurement ([Inference on the NPU](#inference-on-the-npu)), and blur and blend run on the CPU ([Blur and blend on the CPU](#blur-and-blend-on-the-cpu)).
 
 ```
 capture (MJPG) → preprocess → infer [NPU | GPU | CPU] → mask post-process → effects [CPU | iGPU] → virtual camera
@@ -47,7 +47,7 @@ At 30 fps each frame has about 33 ms. The CPU-side steps (MJPEG decode, blur, bl
 
 - **systemd user service:** `sepiad.service` starts the daemon and restarts it if it crashes.
 - **Control without restarting:** `sepiactl` sends commands to the running daemon over a Unix socket (D-Bus can come later).
-- **Camera on only during calls (v1):** run sepiad only when needed (`systemctl --user start sepiad`, or `sepiactl on/off`). Opening the camera automatically when an app reads is a later step; see [On-demand camera](#on-demand-camera-after-v1).
+- **Camera on only during calls (v1):** run sepiad only when needed (`systemctl --user start sepiad`, or `sepiactl on/off`). Opening the camera automatically when an app reads is a later step; see [On-demand camera](#on-demand-camera).
 
 **Controls:** `sepiactl on|off`, `sepiactl blur standard|portrait|off`, `sepiactl edges low|medium|crisp|high`, `sepiactl background IMAGE`, `sepiactl frame on|off`, `sepiactl light on|off`, `sepiactl status`. sepiactl doesn't exist yet. For now sepiad has seven flags: `--model multiclass|humanseg` (default `multiclass`), `--blur standard|portrait` (default `standard`), `--edges low|medium|crisp|high` (default `crisp`), `--smooth steady|fixed` (default `steady`), `--infer NPU|GPU|CPU|none` (default `NPU`; `none` passes frames through unchanged, as the no-effects baseline), `--post cpu|gpu` (default `cpu`) and `--bench SECONDS` ([BENCHMARK.md](BENCHMARK.md#harness)).
 
@@ -66,9 +66,9 @@ At 30 fps each frame has about 33 ms. The CPU-side steps (MJPEG decode, blur, bl
 
 Decided Oct 22, 2026, from the model-only power benchmark ([BENCHMARK.md](BENCHMARK.md#model-only-power-oct-22-2026)). At 30 inferences per second the NPU adds 1.95 W of package power and the iGPU 5.64 W, so the NPU costs about a third as much. It is slightly slower per frame (8.7 vs 7.2 ms), but both are well inside the 33 ms budget. The CPU is ruled out because it manages only 13.8 inferences per second. With inference on the NPU, the iGPU stays free for blur and blend. `--infer GPU` and `--infer CPU` stay available for benchmarking and as fallbacks on machines without a working NPU. The full blur pipeline on battery confirmed the choice: NPU inference adds 6.19 W of package power and GPU inference 10.12 W ([BENCHMARK.md](BENCHMARK.md#blur-pipeline-power-matrix-oct-22-2026)).
 
-### Blur and blend on the CPU, provisionally
+### Blur and blend on the CPU
 
-The blur pipeline power matrix of Oct 22, 2026 came out close to a tie ([BENCHMARK.md](BENCHMARK.md#blur-pipeline-power-matrix-oct-22-2026)). With inference on the NPU, blur and blend on the iGPU cut sepiad's CPU use from 128% to 51%, and package power went from +6.19 to +6.55 W, a gap near the noise of the measurement. In that comparison the CPU cores drew about the same power either way. Both runs used OpenCV's default threads. With one thread, CPU blur costs 54% CPU and +5.00 W ([BENCHMARK.md](BENCHMARK.md#async-inference-and-opencv-threads-oct-22-2026)), and in short runs the iGPU path was worse: 59.4 against 50.7 ms mean latency, 136.7 against 56.5 ms p95, and 1.16 W more package power ([BENCHMARK.md](BENCHMARK.md#mask-from-the-previous-frame-plugged-in-oct-22-2026)). The runs had no app reading Sepia Cam, and a call changes the load on both the CPU (Chrome encodes video) and the iGPU (Chrome draws it). With Meet reading Sepia Cam on Oct 23, 2026, `--post cpu` used 0.19 W less and `--post gpu` had a 6.5 ms lower p95, both about one standard deviation ([BENCHMARK.md](BENCHMARK.md#meet-comparison-and-meet-style-blur-plugged-in-oct-23-2026)). `--post cpu` stays the default, and the choice is still open.
+The blur pipeline power matrix of Oct 22, 2026 came out close to a tie ([BENCHMARK.md](BENCHMARK.md#blur-pipeline-power-matrix-oct-22-2026)). With inference on the NPU, blur and blend on the iGPU cut sepiad's CPU use from 128% to 51%, and package power went from +6.19 to +6.55 W, a gap near the noise of the measurement. In that comparison the CPU cores drew about the same power either way. Both runs used OpenCV's default threads. With one thread, CPU blur costs 54% CPU and +5.00 W ([BENCHMARK.md](BENCHMARK.md#async-inference-and-opencv-threads-oct-22-2026)), and in short runs the iGPU path was worse: 59.4 against 50.7 ms mean latency, 136.7 against 56.5 ms p95, and 1.16 W more package power ([BENCHMARK.md](BENCHMARK.md#mask-from-the-previous-frame-plugged-in-oct-22-2026)). The runs had no app reading Sepia Cam, and a call changes the load on both the CPU (Chrome encodes video) and the iGPU (Chrome draws it). With Meet reading Sepia Cam on Oct 23, 2026, `--post cpu` used 0.19 W less and `--post gpu` had a 6.5 ms lower p95, both about one standard deviation ([BENCHMARK.md](BENCHMARK.md#meet-comparison-and-meet-style-blur-plugged-in-oct-23-2026)). With no clear gain from the iGPU, blur and blend stay on the CPU (decided Jan 2, 2027). `--post gpu` stays available for benchmarking.
 
 ### Edge levels and blur modes
 
@@ -86,7 +86,7 @@ The multiclass model stays the default because it looks clearly better, especial
 
 On Oct 23, 2026 the blur moved to Meet's approach: only background pixels go into it, so the person has no halo. Standard went from 15×15 to 21×21, and high's guided filter window from 9×9 to 5×5 so that it follows hair. Both were picked in a live preview. The default's p95 stayed under 59 ms, and high's still went over 66 ms in two of three runs ([BENCHMARK.md](BENCHMARK.md#meet-comparison-and-meet-style-blur-plugged-in-oct-23-2026)).
 
-### On-demand camera (after v1)
+### On-demand camera
 
 With `exclusive_caps=1`, browsers list the loopback device only while a writer is streaming to it. So sepiad must keep writing to stay visible, yet it should open the real camera only while an app is reading. The plan:
 
@@ -96,7 +96,7 @@ With `exclusive_caps=1`, browsers list the loopback device only while a writer i
 
 Verify the detection against Chrome: its sandboxed processes may hide their open files from `/proc`.
 
-### Framing and lighting without a second model (v1)
+### Framing and lighting without a second model
 
 Framing needs only a person box, which comes from the mask: threshold it and take `cv2.boundingRect`. Portrait light uses the model's face-skin class as the face region. Add a face detector only if these look wrong in practice.
 
@@ -108,7 +108,7 @@ A WebRTC receiver keeps lip sync by holding back whichever stream is early, goin
 
 On average, people notice the sound leading the picture at about 45 ms and accept it up to about 90 ms (ITU-R BT.1359, [summary](https://en.wikipedia.org/wiki/Audio-to-video_synchronization)). Those limits are for the whole path, including the delay Chrome already leaves uncorrected with the real camera.
 
-**Target:** sepiad's added delay, the measured latency minus one frame period (33.3 ms), is at most 20 ms on average and one frame (33 ms) at the 95th percentile, with Meet reading Sepia Cam. In measured latency that is at most 53.3 ms on average and 66.7 ms at the 95th percentile. A recording test in Chrome, the real camera against Sepia Cam, found no large added offset but couldn't resolve 18 ms ([BENCHMARK.md](BENCHMARK.md#av-sync-in-chrome-real-camera-against-sepia-cam-oct-24-2026)).
+**Target:** sepiad's added delay, the measured latency minus one frame period (33.3 ms), is at most 20 ms on average and one frame (33 ms) at the 95th percentile, with Meet reading Sepia Cam. In measured latency that is at most 53.3 ms on average and 66.7 ms at the 95th percentile. In the Oct 24, 2026 call, the multiclass model met the average, at 18.4 to 19.2 ms added, but reached 28.4 to 41.2 ms at the 95th percentile. That is accepted as a known limit ([ROADMAP.md](ROADMAP.md#risks)). A recording test in Chrome, the real camera against Sepia Cam, found no large added offset but couldn't resolve 18 ms ([BENCHMARK.md](BENCHMARK.md#av-sync-in-chrome-real-camera-against-sepia-cam-oct-24-2026)).
 
 ### Camera node selection (Level 2)
 

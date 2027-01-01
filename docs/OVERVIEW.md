@@ -40,7 +40,7 @@ A background daemon, sepiad, reads the real webcam and runs a segmentation model
 
 ## Feature set
 
-Version 1 builds three camera effects (blur, framing, portrait light) on one shared segmentation pass per frame; voice focus comes free from EasyEffects; eye contact and creative filters are out of scope.
+Sepia builds three camera effects on one shared segmentation pass per frame: blur first, then framing and portrait light after the tray app. Voice focus comes free from EasyEffects. Eye contact and creative filters are out of scope.
 
 | Priority | Studio Effect | What it does | Linux implementation | Runs on | Difficulty |
 | --- | --- | --- | --- | --- | --- |
