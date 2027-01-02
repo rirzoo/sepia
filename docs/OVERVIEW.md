@@ -18,7 +18,7 @@ One always-available virtual camera with background blur, framing and lighting t
 
 ## Constraints
 
-- Runs on Fedora, without a full OBS window open all day
+- Runs on Fedora, and experimentally on Ubuntu 26.04, without a full OBS window open all day
 - **Uses no more power than Meet's own blur.** Measured in a call on Oct 24, 2026, the low-power model meets this, at 2.09 W against 2.25 W for Meet. The default model doesn't, at 3.20 W; it stays the default for its better outline ([BENCHMARK.md](BENCHMARK.md#pp-humanseg-against-the-multiclass-model-in-a-meet-call-plugged-in-oct-24-2026))
 - 30 fps at 720p, adding at most 20 ms of delay on average and one frame (33 ms) at the 95th percentile, so the picture doesn't fall noticeably behind the sound ([ARCHITECTURE.md](ARCHITECTURE.md#latency-and-lip-sync))
 
