@@ -1,0 +1,10 @@
+.sepia-preview { width: 320px; height: 180px; background-color: #202020; margin-bottom: 6px; }
+.sepia-rows { spacing: 6px; }
+.sepia-row { spacing: 4px; }
+.sepia-label { width: 48px; }
+.sepia-choice { padding: 6px 4px; border-radius: 8px; background-color: st-transparentize(-st-accent-color, 1); border: 2px solid transparent; font-size: 0.9em; }
+.sepia-choice:hover { background-color: rgba(128, 128, 128, 0.25); }
+.sepia-choice:focus { border-color: -st-accent-color; }
+.sepia-choice:checked { background-color: -st-accent-color; color: -st-accent-fg-color; }
+.sepia-choice:insensitive { opacity: 0.5; }
+.sepia-status { padding: 6px 2px 0; font-size: 0.9em; }

@@ -1,0 +1,7 @@
+{
+  "uuid": "sepia@rirzoo",
+  "name": "Sepia",
+  "description": "Blur your webcam background in any app, from Quick Settings. Needs the sepiad daemon.",
+  "shell-version": ["50"],
+  "url": "https://github.com/rirzoo/sepia"
+}

@@ -36,7 +36,6 @@ from openvino.preprocess import ColorFormat
 
 from sepiacam.control import CHOICES, SOCK, Control, load_settings, serve
 
-CAM = "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:5:1.0-video-index0"  # RGB camera; by-id points at the IR one
 VCAM = "/dev/video10"
 MODELS = Path(__file__).resolve().parent.parent / "models"
 # file in models/ and input size (w, h). humanseg is PaddleSeg's PP-HumanSeg v2 Lite portrait model,
@@ -153,9 +152,31 @@ def placeholder(text):
     return cv2.putText(img, text, ((W - w) // 2, (H + h) // 2), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (200,) * 3, 2, cv2.LINE_AA)
 
 
+def find_camera():
+    """The first webcam that offers MJPG, by its stable path. Infrared cameras offer only greyscale. /dev/v4l/by-id won't
+    do: on some laptops the RGB and infrared cameras share one name there."""
+    for path in sorted(Path("/dev/v4l/by-path").glob("*-video-index0")):
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            for i in range(32):  # VIDIOC_ENUM_FMT, struct v4l2_fmtdesc; fails after the last format
+                fmt = bytearray(struct.pack("II", i, 1) + bytes(56))
+                fcntl.ioctl(fd, 3 << 30 | 64 << 16 | ord("V") << 8 | 2, fmt)
+                if fmt[44:48] == b"MJPG":
+                    return str(path)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return None
+
+
 def open_camera():
-    cam = cv2.VideoCapture(CAM, cv2.CAP_V4L2)
-    if not cam.isOpened():
+    path = find_camera()  # each time, so a webcam plugged in later is found too
+    cam = cv2.VideoCapture(path, cv2.CAP_V4L2) if path else None
+    if not cam or not cam.isOpened():
         return None
     cam.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # YUYV gives only 10 fps at 720p
     cam.set(cv2.CAP_PROP_FRAME_WIDTH, W)
@@ -163,7 +184,7 @@ def open_camera():
     cam.set(cv2.CAP_PROP_FPS, FPS)
     cam.set(cv2.CAP_PROP_CONVERT_RGB, 0)  # hand over the raw MJPEG, so decode is timed on its own
     # Otherwise the camera lengthens exposure in low light and drops to about 10 fps; it resets at every reboot.
-    subprocess.run(["v4l2-ctl", "-d", CAM, "-c", "exposure_dynamic_framerate=0"], check=False)
+    subprocess.run(["v4l2-ctl", "-d", path, "-c", "exposure_dynamic_framerate=0"], check=False)
     return cam
 
 
@@ -269,7 +290,7 @@ def main():
                 server = serve(ctl)
             except RuntimeError as e:
                 sys.exit(f"sepiad: {e}")
-        print(f"sepiad: {CAM} -> {vcam.device}, model {args.model}, blur {args.blur}, edges {args.edges}, "
+        print(f"sepiad: {find_camera() or 'no webcam yet'} -> {vcam.device}, model {args.model}, blur {args.blur}, edges {args.edges}, "
               f"smooth {args.smooth}, infer {args.infer}, post {args.post}", flush=True)
         try:
             run(args, ctl, vcam, Readers() if server else None)
@@ -316,7 +337,7 @@ def run(args, ctl, vcam, readers):
                     cam, good_at = open_camera(), time.monotonic()
                 if not cam:
                     if not readers:
-                        sys.exit(f"sepiad: can't open the camera {CAM}")
+                        sys.exit("sepiad: can't open the camera")
                     if now >= retry_at:
                         retry_at, ctl.error = now + RETRY, NO_CAMERA
                     vcam.send(placeholder(NO_CAMERA))
@@ -332,7 +353,7 @@ def run(args, ctl, vcam, readers):
                 time.sleep(0.01)
                 if time.monotonic() - good_at > RETRY:  # busy, unplugged, or gone after suspend: close and try again
                     if not readers:
-                        sys.exit(f"sepiad: no frames from the camera {CAM}")
+                        sys.exit("sepiad: no frames from the camera")
                     close()
                     retry_at, ctl.error = time.monotonic() + RETRY, NO_CAMERA
                 continue

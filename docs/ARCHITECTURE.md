@@ -4,15 +4,15 @@ How Sepia's parts fit together, how each frame is processed, and the decisions b
 
 ## Overview
 
-sepiad is a background program that reads the webcam, blurs the background and writes the result to a virtual camera, "Sepia Cam", which apps list like any other webcam. It opens the webcam only while something is watching. `sepiactl` changes its settings while it runs.
+sepiad is a background program that reads the webcam, blurs the background and writes the result to a virtual camera, "Sepia Cam", which apps list like any other webcam. It opens the webcam only while something is watching. A tile in GNOME's Quick Settings and the `sepiactl` command change its settings while it runs.
 
 ```mermaid
 flowchart LR
     cam[Webcam] --> sepiad
     sepiad --> vcam["Sepia Cam<br>/dev/video10"] --> app[Meet, WhatsApp Web, ...]
     vcam -. an app started or stopped reading .-> sepiad
-    sepiactl <-- settings, state --> sock([sepia.sock]) <--> sepiad
-    sepiactl -- on, off --> systemd -- starts, restarts --> sepiad
+    clients[Quick Settings tile,<br>sepiactl] <-- settings, state, preview --> sock([sepia.sock]) <--> sepiad
+    clients -- on, off --> systemd -- starts, restarts --> sepiad
     sepiad <--> file[(settings.json)]
 ```
 
@@ -21,6 +21,7 @@ flowchart LR
 | sepiad | Runs the frame loop in its main thread and answers the control socket in others |
 | `sepia.sock` | A Unix domain socket in `$XDG_RUNTIME_DIR`, a folder only the user can open. It carries settings, state and preview frames |
 | sepiactl | Sends one request to the socket for each command. `on` and `off` go to systemd instead |
+| Quick Settings tile | The GNOME extension `sepia@rirzoo`. It uses the same socket as sepiactl, and systemd for on and off |
 | systemd user service | Starts sepiad at login if it was last left on, and restarts it after a crash |
 | v4l2loopback | The kernel module behind Sepia Cam. It tells sepiad when an app starts or stops reading |
 
@@ -60,11 +61,30 @@ At 30 fps each frame has about 33 ms. sepiad times every step under `--bench`. T
 - **Cheap blur:** blur a 320×180 copy, then upscale it. A small kernel on the small copy looks like a large kernel at full size.
 - **Blend without float copies:** `cv2.blendLinear` blends in one call, without a float copy of the frame.
 - **One OpenCV thread:** sepiad calls `cv2.setNumThreads(1)`. Splitting each 720p call across all 18 CPU threads cost more than it saved: on battery, one thread used 1.02 W less package power and 54% CPU instead of 129%, with blur and blend at 8.4 ms ([BENCHMARK.md](BENCHMARK.md#async-inference-and-opencv-threads-oct-22-2026)).
-- **Mask from the previous frame:** the NPU segments frame N while the CPU blends frame N with the mask of frame N−1 and sends it. No frame waits for inference; the mask trails the picture by one frame, on top of the temporal smoothing. On Oct 22, 2026 this cut latency from 66.7 to 51.1 ms mean and from 86.2 to 60.9 ms at the 95th percentile, for 0.2 to 0.4 W more package power ([BENCHMARK.md](BENCHMARK.md#mask-from-the-previous-frame-plugged-in-oct-22-2026)). An earlier trial held each frame back until its own mask arrived, which added about a frame of latency.
+- **Mask from the previous frame** (shown in the diagram): the NPU segments frame N while the CPU blends frame N with the mask of frame N−1 and sends it. No frame waits for inference; the mask trails the picture by one frame, on top of the temporal smoothing. On Oct 22, 2026 this cut latency from 66.7 to 51.1 ms mean and from 86.2 to 60.9 ms at the 95th percentile, for 0.2 to 0.4 W more package power ([BENCHMARK.md](BENCHMARK.md#mask-from-the-previous-frame-plugged-in-oct-22-2026)). An earlier trial held each frame back until its own mask arrived, which added about a frame of latency.
+
+```mermaid
+sequenceDiagram
+    participant Cam as Webcam
+    participant CPU
+    participant NPU
+    participant App as Sepia Cam
+    Cam->>CPU: frame N
+    NPU-->>CPU: mask of frame N−1, finished in the meantime
+    CPU->>NPU: start on frame N
+    par
+        Note over NPU: segments frame N
+    and
+        Note over CPU: smooths the mask, blurs and blends frame N
+        CPU->>App: frame N
+    end
+    Cam->>CPU: frame N+1
+    NPU-->>CPU: mask of frame N
+```
 
 ### The webcam
 
-sepiad opens the RGB camera by its stable path, `/dev/v4l/by-path/pci-0000:00:14.0-usb-0:5:1.0-video-index0`, and requests MJPG at 1280×720, 30 fps. It doesn't use `/dev/v4l/by-id/`, because the RGB and IR interfaces share one by-id name and the link points at the IR camera.
+sepiad uses the first webcam that offers MJPG and asks it for 1280×720 at 30 fps. It looks again each time it opens the camera (`find_camera`), so a webcam plugged in later is found too. Infrared cameras offer only greyscale, so they are skipped. The search goes through `/dev/v4l/by-path/` and not `/dev/v4l/by-id/`, because on this laptop the RGB and infrared cameras share one by-id name and the link points at the infrared one.
 
 It also turns off `exposure_dynamic_framerate` each time the camera opens. Otherwise the camera lengthens exposure in low light and drops to about 10 fps. The setting doesn't survive a reboot, and other apps can turn it back on.
 
@@ -98,6 +118,22 @@ The first NPU compile of a model takes seconds. sepiad sets `CACHE_DIR` to `~/.c
 
 To switch models while running, a socket thread compiles the new one while the frame loop keeps using the old. The loop picks up the new model between two frames and restarts the mask smoothing. If the new model won't load, the old one stays and the client gets the error.
 
+```mermaid
+sequenceDiagram
+    participant UI as Tile or sepiactl
+    participant Sock as Socket thread
+    participant Frames as Frame loop
+    UI->>Sock: set model to humanseg
+    Note over Frames: keeps sending frames<br>with the old model
+    Sock->>Sock: compile for the NPU, or load from the cache
+    alt it loads
+        Sock->>Frames: new model, used from the next frame
+        Sock-->>UI: the new state
+    else it fails
+        Sock-->>UI: the error, nothing changed
+    end
+```
+
 ### Overlapping inference with the CPU work
 
 sepiad uses one infer request. Each frame, the loop waits for the previous request to finish, copies its mask, and calls `start_async` with the new frame. The NPU then works while the CPU blends, sends and decodes. With the overlap, the wait for the NPU fell from 14.1 to 0.6 ms ([BENCHMARK.md](BENCHMARK.md#mask-from-the-previous-frame-plugged-in-oct-22-2026)).
@@ -111,6 +147,20 @@ sepiad uses one infer request. Each frame, the loop waits for the previous reque
 ### On-demand camera
 
 Browsers list Sepia Cam only while something is writing to it (a result of `exclusive_caps=1`). So sepiad always writes to it, but keeps the webcam closed until someone is watching:
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Idle
+    Idle --> Running: an app reads, or the preview opens
+    Idle --> Retrying: the webcam can't be read
+    Running --> Lingering: the last one leaves
+    Lingering --> Running: one comes back
+    Lingering --> Idle: after 3 s
+    Running --> Retrying: no frames for 2 s
+    Retrying --> Running: the webcam works again
+    Retrying --> Idle: nobody is watching
+```
 
 | State | Webcam | What Sepia Cam shows |
 | --- | --- | --- |
@@ -144,6 +194,14 @@ Settings are saved to `~/.config/sepia/settings.json` and used at the next start
 
 `sepiad` takes `--model`, `--blur` and `--edges` with the same values, plus `--smooth steady|fixed`, `--infer NPU|GPU|CPU|none` (`none` passes frames through unchanged, as the no-effects baseline), `--post cpu|gpu` and `--bench SECONDS` ([BENCHMARK.md](BENCHMARK.md#harness)).
 
+### Quick Settings tile
+
+Clicking the tile turns sepiad on or off, with the same systemd commands as `sepiactl on` and `off`. Its arrow opens a menu with the live preview and buttons for blur, edges and model.
+
+- **It keeps no settings.** It shows what sepiad reports, so changes made with sepiactl appear too. The state refreshes when Quick Settings opens, every 2 s while the tile's menu is open, and when sepiad's socket appears or goes away.
+- **The preview runs only while the tile's own menu is open.** It turns the webcam on, so opening Quick Settings to change the volume doesn't start it. Closing the menu ends the connection, and sepiad closes the webcam 3 s later unless an app is using it. GNOME unloads the extension when the screen locks, which ends the preview too.
+- **It doesn't block the desktop.** Every socket call is asynchronous, and sepiad does the resizing and mirroring. The tile only hands the finished frame to `St.ImageContent`.
+
 ## Code
 
 | File | What it holds |
@@ -151,9 +209,11 @@ Settings are saved to `~/.config/sepia/settings.json` and used at the next start
 | `sepiacam/sepiad.py` | The daemon. `build_model` adds the processing to the chosen model, `smooth` and `edge_mask` shape the mask, and `blur_background` does the blend, on NumPy arrays or on `cv2.UMat` for the iGPU. `Readers` listens for the v4l2loopback event, and `run` is the frame loop with its idle state. Also `--bench` timing, power and the bench.csv row |
 | `sepiacam/control.py` | Settings, the state shared with the frame loop, the socket server, and `request`, the client side |
 | `sepiacam/sepiactl.py` | The `sepiactl` command |
+| `extension/sepia@rirzoo/` | The Quick Settings tile, in JavaScript: `extension.js` is the tile and its menu, `client.js` the socket and preview client |
 | `systemd/sepiad.service` | The systemd user service |
 | `tests/test_sepiad.py` | Checks the processing built into both models, the blend maths, the blur modes and edge levels, and that the CPU and iGPU paths give the same image |
 | `tests/test_control.py` | Checks settings and their file, requests over a real socket, model switching, and the preview. Needs no camera |
+| `install.sh` | Installs or updates everything on Fedora; each step does nothing if it is already done |
 | `pyproject.toml` | The `sepiacam` package and its two commands; only pyvirtualcam comes from pip |
 | `scripts/bench_*.py` | `bench_infer_power.py` measures the model alone. `bench_matrix.py` runs `sepiad --bench` over the configurations, with idle phases in between. `bench_meet.py` measures the laptop during a Meet call |
 | `scripts/preview_*.py` | Live previews for choices made by eye: `preview_scaling.py` for the input scaling, `preview_models.py` for the smaller models |
@@ -211,10 +271,6 @@ A WebRTC receiver keeps lip sync by holding back whichever stream is early, goin
 On average, people notice the sound leading the picture at about 45 ms and accept it up to about 90 ms (ITU-R BT.1359, [summary](https://en.wikipedia.org/wiki/Audio-to-video_synchronization)). Those limits are for the whole path, including the delay Chrome already leaves uncorrected with the real camera.
 
 **Target:** sepiad's added delay, the measured latency minus one frame period (33.3 ms), is at most 20 ms on average and one frame (33 ms) at the 95th percentile, with Meet reading Sepia Cam. In measured latency that is at most 53.3 ms on average and 66.7 ms at the 95th percentile. In the Oct 24, 2026 call, the multiclass model met the average, at 18.4 to 19.2 ms added, but reached 28.4 to 41.2 ms at the 95th percentile. That is accepted as a known limit ([ROADMAP.md](ROADMAP.md#risks)). A recording test in Chrome, the real camera against Sepia Cam, found no large added offset but couldn't resolve 18 ms ([BENCHMARK.md](BENCHMARK.md#av-sync-in-chrome-real-camera-against-sepia-cam-oct-24-2026)).
-
-### Camera node selection (Level 2)
-
-Other laptops number their cameras differently, and by-id can collide as it does here. Level 2 picks the first capture node that offers MJPG or YUYV, and skips greyscale-only (IR) nodes.
 
 ### Persistent virtual camera
 
