@@ -357,3 +357,25 @@ Neither round held still. In round A the offset drifted by about 0.5 ms a second
 A first round B was discarded. The page had recorded the mic of a pair of Bluetooth headphones, which had become the default input and barely heard the beep.
 
 **Decision:** the test rules out a large added offset, but it can't resolve 18 ms. Sepia's share stays measured from timestamps ([Where the latency goes](#where-the-latency-goes-oct-24-2026)). Looking into the drift would need a flash-and-beep source that can be trusted.
+
+### Control socket and on-demand camera, on power saver (Jan 2, 2027)
+
+Jan 2, 14:47 to 14:54 IST: `sepiad --bench 60` 3 times per version, alternating, between `main` (5c0b793) and the code committed with this entry, which adds the control socket, the on-demand camera and live settings. On battery (42%) with the laptop in power saver (`epp` is `power` in every row), so these numbers compare only with each other. Real camera, nothing reading Sepia Cam, default settings, OpenVINO 2025.1, `intel-npu-driver` 1.16.0. The power counters were closed, so there are no power numbers.
+
+| Version | fps per run | Latency mean per run | p95 per run | Decode | Blur and blend | sepiad CPU |
+| --- | --- | --- | --- | --- | --- | --- |
+| before | 29.8, 29.8, 29.1 | 77.9, 71.5, 146.1 ms | 110.1, 88.6, 172.9 ms | 12.97 ms | 16.36 ms | 100% |
+| after | 29.8, 29.5, 29.0 | 71.6, 112.6, 148.1 ms | 88.8, 165.5, 172.6 ms | 13.27 ms | 16.36 ms | 100% |
+
+The work per frame is the same. In this profile the processing takes up nearly all of the 33 ms frame time, so frames sometimes queue and latency jumps between about 70 and 150 ms in both versions. That makes latency useless for comparing them.
+
+**On demand and live changes,** same session, with sepiad running as a daemon and a test program reading Sepia Cam:
+
+| Check | Result |
+| --- | --- |
+| Webcam open after an app starts reading | 0.33 s |
+| Webcam closed after the app stops | 3.09 s, of which 3 s is the linger |
+| Longest gap between frames when blur or edges change | 75 ms, against 52 ms with no change |
+| Longest gap when the model changes | 114 ms |
+| Preview during a call | 16.3 fps, with the app still getting 27.7 fps (28.4 without the preview) |
+| Webcam back after another program releases it | 2.39 s |

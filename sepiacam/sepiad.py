@@ -1,9 +1,13 @@
 """sepiad: read the webcam, blur the background, and write the result to the Sepia Cam virtual camera.
 
-Run: sepiad [--model multiclass|humanseg] [--blur standard|portrait] [--edges low|medium|crisp|high]
+The camera is open only while an app reads Sepia Cam or the tray app shows its preview. In between, sepiad sends a
+placeholder picture, so that browsers keep listing the camera. sepiactl changes blur, edges and model while it runs
+(sepiacam/control.py), and sepiad saves them for the next start; flags win over saved settings.
+
+Run: sepiad [--model multiclass|humanseg] [--blur off|standard|portrait] [--edges low|medium|crisp|high]
            [--smooth steady|fixed] [--infer NPU|GPU|CPU|none] [--post cpu|gpu] [--bench SECONDS]
 
---bench runs for SECONDS after a short warm-up, prints the time per stage, fps, latency, CPU use and
+--bench keeps the camera open, ignores saved settings and runs for SECONDS after a short warm-up, prints the time per stage, fps, latency, CPU use and
 power, and appends one row to bench.csv in the current directory (docs/BENCHMARK.md). The infer stage is
 only the wait for the previous frame's mask, since inference overlaps the rest of the loop. Power needs the
 RAPL counters opened first (docs/SETUP.md, step 6); without them the power columns stay empty. SIGUSR1 starts the
@@ -11,8 +15,12 @@ window again, and SIGINT during a window writes its row; scripts/bench_meet.py u
 """
 import argparse
 import csv
+import fcntl
+import functools
 import os
+import select
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -25,6 +33,8 @@ import openvino as ov
 import openvino.opset13 as ops
 import pyvirtualcam
 from openvino.preprocess import ColorFormat
+
+from sepiacam.control import CHOICES, SOCK, Control, load_settings, serve
 
 CAM = "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:5:1.0-video-index0"  # RGB camera; by-id points at the IR one
 VCAM = "/dev/video10"
@@ -39,6 +49,9 @@ DOMAINS = {"pkg": "intel-rapl:0", "core": "intel-rapl:0:0", "gfx": "intel-rapl:0
 BAT = Path("/sys/class/power_supply/BAT1")
 NPU_BUSY = Path("/sys/class/accel/accel0/device/npu_busy_time_us")
 EPP = Path("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")  # balance_power = battery profile
+LINGER = 3  # seconds the camera stays open after the last reader, so that an app reopening it doesn't wait
+RETRY = 2  # seconds between tries to open a camera that is busy or unplugged
+NO_CAMERA = "Can't read the camera. Another app may be using it."
 WARMUP = 30  # frames left out of --bench: OpenCL kernel builds, first inferences, camera exposure settling
 STAGES = ["wait", "decode", "pre", "infer", "mask", "post", "send"]
 BLURS = {"standard": (21, 21), "portrait": (5, 5)}  # Gaussian kernel on the 320x180 copy; portrait is the lighter blur
@@ -113,10 +126,37 @@ def blur_background(frame, mask, blur="standard"):
     return cv2.blendLinear(frame, cv2.resize(blurred, (W, H)), w, cv2.subtract(1.0, w))
 
 
+class Readers:
+    """Whether an app is reading Sepia Cam. v4l2loopback queues an event when a reader starts or stops streaming, also
+    when the reader crashes. It allows one reader at a time, so the event carries 1 or 0."""
+    TYPE = 0x08000000 + 0x08E00000 + 1  # V4L2_EVENT_PRI_CLIENT_USAGE in v4l2loopback.c
+    SUBSCRIBE = 1 << 30 | 32 << 16 | ord("V") << 8 | 90  # VIDIOC_SUBSCRIBE_EVENT
+    DEQUEUE = 2 << 30 | 136 << 16 | ord("V") << 8 | 89  # VIDIOC_DQEVENT, struct v4l2_event on 64-bit
+
+    def __init__(self, device=VCAM):
+        self.fd, self.active = os.open(device, os.O_RDWR | os.O_NONBLOCK), False
+        fcntl.ioctl(self.fd, self.SUBSCRIBE, struct.pack("8I", self.TYPE, 0, 1, *[0] * 5))  # 1: send the current state
+
+    def poll(self, timeout=0):
+        while select.select([], [], [self.fd], timeout)[2]:
+            event = bytearray(136)
+            fcntl.ioctl(self.fd, self.DEQUEUE, event)
+            self.active, timeout = bool(struct.unpack_from("I", event, 8)[0]), 0
+        return self.active
+
+
+@functools.lru_cache(maxsize=4)
+def placeholder(text):
+    """What Sepia Cam shows while the real camera is closed."""
+    img = np.full((H, W, 3), 32, np.uint8)
+    (w, h), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 1.1, 2)
+    return cv2.putText(img, text, ((W - w) // 2, (H + h) // 2), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (200,) * 3, 2, cv2.LINE_AA)
+
+
 def open_camera():
     cam = cv2.VideoCapture(CAM, cv2.CAP_V4L2)
     if not cam.isOpened():
-        sys.exit(f"sepiad: can't open the camera {CAM}")
+        return None
     cam.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # YUYV gives only 10 fps at 720p
     cam.set(cv2.CAP_PROP_FRAME_WIDTH, W)
     cam.set(cv2.CAP_PROP_FRAME_HEIGHT, H)
@@ -187,10 +227,11 @@ def append_row(row, path="bench.csv"):
 
 def main():
     p = argparse.ArgumentParser(description="Blur the webcam background and write it to the Sepia Cam virtual camera.")
-    p.add_argument("--model", default="multiclass", choices=list(MODEL),
+    p.add_argument("--model", default="multiclass", choices=CHOICES["model"],
                    help="segmentation model (default multiclass); humanseg is about 3 times faster, with looser edges")
-    p.add_argument("--blur", default="standard", choices=list(BLURS), help="standard, or portrait for a lighter blur")
-    p.add_argument("--edges", default="crisp", choices=["low", "medium", "crisp", "high"],
+    p.add_argument("--blur", default="standard", choices=CHOICES["blur"],
+                   help="standard, portrait for a lighter blur, or off")
+    p.add_argument("--edges", default="crisp", choices=CHOICES["edges"],
                    help="edge sharpness (default crisp); high follows hair most closely and adds about 4 ms of latency")
     p.add_argument("--smooth", default="steady", choices=["fixed", "steady"],
                    help="mask smoothing over time (default steady): holds the outline still while the person is still")
@@ -199,83 +240,156 @@ def main():
     p.add_argument("--post", default="cpu", choices=["cpu", "gpu"], help="where blur and blend run; gpu uses OpenCL")
     p.add_argument("--bench", type=float, metavar="SECONDS", help="measure for SECONDS, append a row to bench.csv, exit")
     args = p.parse_args()
+    if not args.bench:
+        p.set_defaults(**load_settings())
+        args = p.parse_args()
     # OpenCV splits each call over every CPU thread; for 720p frames the threads mostly wait. One thread cut
     # package power by 1 W and CPU use from 129% to 54% on battery, and blur and blend still fit (docs/BENCHMARK.md).
     cv2.setNumThreads(1)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # systemctl stop: close the camera and the socket
 
-    req = None
-    if args.infer != "none":
-        core = ov.Core()
-        core.set_property({"CACHE_DIR": os.path.expanduser("~/.cache/sepia")})  # later NPU compiles are near-instant
-        req = core.compile_model(build_model(core, args.model), args.infer).create_infer_request()
+    core = ov.Core()
+    core.set_property({"CACHE_DIR": os.path.expanduser("~/.cache/sepia")})  # later NPU compiles are near-instant
+
+    def load_model(name):
+        if args.infer == "none":
+            return None
+        return core.compile_model(build_model(core, name), args.infer).create_infer_request()
+
+    ctl = Control({k: getattr(args, k) for k in CHOICES}, load_model)
+    try:
+        vcam = pyvirtualcam.Camera(W, H, FPS, device=VCAM, fmt=pyvirtualcam.PixelFormat.BGR)
+    except RuntimeError as e:
+        sys.exit(f"sepiad: can't write to {VCAM}. Is sepiad already running, or v4l2loopback not loaded?\n{e}")
+    with vcam:
+        server = None
+        if not args.bench:
+            vcam.send(placeholder("Sepia"))
+            try:
+                server = serve(ctl)
+            except RuntimeError as e:
+                sys.exit(f"sepiad: {e}")
+        print(f"sepiad: {CAM} -> {vcam.device}, model {args.model}, blur {args.blur}, edges {args.edges}, "
+              f"smooth {args.smooth}, infer {args.infer}, post {args.post}", flush=True)
+        try:
+            run(args, ctl, vcam, Readers() if server else None)
+        finally:
+            if server:
+                server.server_close()
+                SOCK.unlink(missing_ok=True)
+
+
+def run(args, ctl, vcam, readers):
+    """The frame loop. Without readers (--bench) the camera stays open."""
     upload = cv2.UMat if args.post == "gpu" else np.asarray
-
-    cam = open_camera()
     times, latency = {s: [] for s in STAGES}, []
-    frames, start, prev, started = 0, None, None, False
+    frames, start = 0, None
     restart = []
     signal.signal(signal.SIGUSR1, lambda *_: restart.append(True))
-    try:
-        with pyvirtualcam.Camera(W, H, FPS, device=VCAM, fmt=pyvirtualcam.PixelFormat.BGR) as vcam:
-            print(f"sepiad: {CAM} -> {vcam.device}, model {args.model}, blur {args.blur}, edges {args.edges}, "
-                  f"smooth {args.smooth}, infer {args.infer}, "
-                  f"post {args.post}", flush=True)
-            while True:
-                t = [time.perf_counter()]
-                ok, buf = cam.read()
-                captured = cam.get(cv2.CAP_PROP_POS_MSEC)  # driver timestamp, CLOCK_MONOTONIC in ms
-                t.append(time.perf_counter())
-                frame = cv2.imdecode(buf, cv2.IMREAD_COLOR) if ok else None
-                if frame is None:
-                    continue
-                t.append(time.perf_counter())
-                out = frame
-                if req:
-                    inp = cv2.resize(frame, MODEL[args.model][1])
-                    t.append(time.perf_counter())
-                    # This frame is blended with the previous frame's mask, so no frame waits for the NPU: it
-                    # segments this frame while the CPU blends, sends and decodes the next. The mask trails by a frame.
-                    if started:
-                        req.wait()
-                    else:
-                        req.infer([inp[None]])  # first frame: wait for its own mask
-                    mask = req.get_output_tensor().data[0]
-                    prev = smooth(mask, prev, args.smooth)
-                    req.start_async([inp[None]])
-                    started = True
-                    t.append(time.perf_counter())
-                    weights = edge_mask(prev, frame, args.edges)
-                    t.append(time.perf_counter())
-                    out = blur_background(upload(frame), upload(weights), args.blur)
-                    if isinstance(out, cv2.UMat):
-                        out = out.get()
-                    t.append(time.perf_counter())
-                else:
-                    t += [t[-1]] * 4
-                vcam.send(out)
-                t.append(time.perf_counter())
+    cam, wanted_at, retry_at, good_at = None, 0, 0, 0
+    (model, req), prev, started = ctl.engine, None, False
 
-                if not args.bench:
+    def close():
+        nonlocal cam, prev, started
+        if cam:
+            cam.release()
+        if started:
+            req.wait()
+        cam, prev, started, ctl.camera = None, None, False, False
+
+    try:
+        while True:
+            now = time.monotonic()
+            if readers:
+                ctl.app = readers.poll(0 if cam else 0.2)  # while idle, this is the wait between placeholder frames
+                if ctl.app or ctl.previews:
+                    wanted_at = now
+                elif not cam or now - wanted_at > LINGER:
+                    close()
+                    ctl.error = ""
+                    vcam.send(placeholder("Sepia"))
                     continue
-                if restart:
-                    restart.clear()
-                    times, latency, frames, start = {s: [] for s in STAGES}, [], 0, None
-                frames += 1
-                if not start:
-                    if frames == WARMUP:
-                        start, frames = counters(), 0
+            if not cam:
+                if now >= retry_at:
+                    if not ctl.error:
+                        vcam.send(placeholder("Starting the camera"))
+                    cam, good_at = open_camera(), time.monotonic()
+                if not cam:
+                    if not readers:
+                        sys.exit(f"sepiad: can't open the camera {CAM}")
+                    if now >= retry_at:
+                        retry_at, ctl.error = now + RETRY, NO_CAMERA
+                    vcam.send(placeholder(NO_CAMERA))
+                    ctl.publish(placeholder(NO_CAMERA), mirror=False)
+                    continue
+
+            t = [time.perf_counter()]
+            ok, buf = cam.read()
+            captured = cam.get(cv2.CAP_PROP_POS_MSEC)  # driver timestamp, CLOCK_MONOTONIC in ms
+            t.append(time.perf_counter())
+            frame = cv2.imdecode(buf, cv2.IMREAD_COLOR) if ok else None
+            if frame is None:
+                time.sleep(0.01)
+                if time.monotonic() - good_at > RETRY:  # busy, unplugged, or gone after suspend: close and try again
+                    if not readers:
+                        sys.exit(f"sepiad: no frames from the camera {CAM}")
+                    close()
+                    retry_at, ctl.error = time.monotonic() + RETRY, NO_CAMERA
+                continue
+            good_at, ctl.camera, ctl.error = time.monotonic(), True, ""
+            t.append(time.perf_counter())
+            out, settings = frame, ctl.settings
+            if ctl.engine[1] is not req or settings["blur"] == "off":  # a new model, or no model needed
+                if started:
+                    req.wait()
+                (model, req), prev, started = ctl.engine, None, False
+            if req and settings["blur"] != "off":
+                inp = cv2.resize(frame, MODEL[model][1])
+                t.append(time.perf_counter())
+                # This frame is blended with the previous frame's mask, so no frame waits for the NPU: it
+                # segments this frame while the CPU blends, sends and decodes the next. The mask trails by a frame.
+                if started:
+                    req.wait()
                 else:
-                    latency.append(time.clock_gettime(time.CLOCK_MONOTONIC) * 1000 - captured)
-                    for s, a, b in zip(STAGES, t, t[1:]):
-                        times[s].append(b - a)
-                    if t[-1] - start[0] >= args.bench:
-                        report(args, start, counters(), frames, times, latency)
-                        return
+                    req.infer([inp[None]])  # first frame: wait for its own mask
+                mask = req.get_output_tensor().data[0]
+                prev = smooth(mask, prev, args.smooth)
+                req.start_async([inp[None]])
+                started = True
+                t.append(time.perf_counter())
+                weights = edge_mask(prev, frame, settings["edges"])
+                t.append(time.perf_counter())
+                out = blur_background(upload(frame), upload(weights), settings["blur"])
+                if isinstance(out, cv2.UMat):
+                    out = out.get()
+                t.append(time.perf_counter())
+            else:
+                t += [t[-1]] * 4
+            vcam.send(out)
+            t.append(time.perf_counter())
+            ctl.publish(out)
+
+            if not args.bench:
+                continue
+            if restart:
+                restart.clear()
+                times, latency, frames, start = {s: [] for s in STAGES}, [], 0, None
+            frames += 1
+            if not start:
+                if frames == WARMUP:
+                    start, frames = counters(), 0
+            else:
+                latency.append(time.clock_gettime(time.CLOCK_MONOTONIC) * 1000 - captured)
+                for s, a, b in zip(STAGES, t, t[1:]):
+                    times[s].append(b - a)
+                if t[-1] - start[0] >= args.bench:
+                    report(args, start, counters(), frames, times, latency)
+                    return
     except KeyboardInterrupt:
         if start and frames:
             report(args, start, counters(), frames, times, latency)
     finally:
-        cam.release()
+        close()
 
 
 if __name__ == "__main__":

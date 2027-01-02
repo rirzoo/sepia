@@ -1,100 +1,202 @@
 # Architecture
 
-How sepiad and sepiactl work, and the decisions behind the design.
+How Sepia's parts fit together, how each frame is processed, and the decisions behind the design.
 
-## How sepiad works
+## Overview
 
-sepiad runs a one-time setup, then a loop that runs on every frame. Inference runs on the device chosen by `--infer`; blur and blend run on the CPU or the iGPU, chosen by `--post`. By default inference runs on the NPU, chosen by measurement ([Inference on the NPU](#inference-on-the-npu)), and blur and blend run on the CPU ([Blur and blend on the CPU](#blur-and-blend-on-the-cpu)).
+sepiad is a background program that reads the webcam, blurs the background and writes the result to a virtual camera, "Sepia Cam", which apps list like any other webcam. It opens the webcam only while something is watching. `sepiactl` changes its settings while it runs.
 
+```mermaid
+flowchart LR
+    cam[Webcam] --> sepiad
+    sepiad --> vcam["Sepia Cam<br>/dev/video10"] --> app[Meet, WhatsApp Web, ...]
+    vcam -. an app started or stopped reading .-> sepiad
+    sepiactl <-- settings, state --> sock([sepia.sock]) <--> sepiad
+    sepiactl -- on, off --> systemd -- starts, restarts --> sepiad
+    sepiad <--> file[(settings.json)]
 ```
-capture (MJPG) → preprocess → infer [NPU | GPU | CPU] → mask post-process → effects [CPU | iGPU] → virtual camera
+
+| Part | What it does |
+| --- | --- |
+| sepiad | Runs the frame loop in its main thread and answers the control socket in others |
+| `sepia.sock` | A Unix domain socket in `$XDG_RUNTIME_DIR`, a folder only the user can open. It carries settings, state and preview frames |
+| sepiactl | Sends one request to the socket for each command. `on` and `off` go to systemd instead |
+| systemd user service | Starts sepiad at login if it was last left on, and restarts it after a crash |
+| v4l2loopback | The kernel module behind Sepia Cam. It tells sepiad when an app starts or stops reading |
+
+## The frame pipeline
+
+```mermaid
+flowchart LR
+    a[Capture<br>720p MJPG] --> b[Decode<br>CPU] --> c[Resize<br>CPU] --> d[Model<br>NPU] --> e[Smooth and<br>shape the mask<br>CPU] --> f[Blur and blend<br>CPU] --> g[Sepia Cam]
+    b --> f
 ```
 
-### Setup (once at start)
-
-1. **Load the model.** MediaPipe Selfie Multiclass (`selfie_multiclass_256x256.tflite`, 16 MB, 256×256 RGB input). For each pixel it returns scores for six classes: background, hair, body skin, face skin, clothes, other. The scores are raw logits, so sepiad applies a softmax: the person mask is 1 − P(background), and the face-skin class gives portrait light its face region. OpenVINO reads `.tflite` directly. With `--model humanseg`, sepiad loads PaddleSeg's PP-HumanSeg v2 Lite portrait model instead: 256×144 input, 937,025 weights, converted once to OpenVINO IR ([SETUP.md](SETUP.md), step 8). It returns softmax scores for background and person, and the person channel is the mask. It is the fallback, with a looser outline than the multiclass model ([below](#the-multiclass-model-with-pp-humanseg-as-the-fallback)).
-2. **Compile for the chosen device.** `core.compile_model(model, device)`. The NPU needs fixed input shapes, which this model already has. The first NPU compile takes seconds, so set `CACHE_DIR` (with `~` expanded) to make later starts near-instant.
-3. **Open devices.** Read from the RGB camera by its stable path, `/dev/v4l/by-path/pci-0000:00:14.0-usb-0:5:1.0-video-index0`, and request MJPG at 1280×720, 30 fps. Turn off `exposure_dynamic_framerate` each time the camera opens (`v4l2-ctl -d /dev/video0 -c exposure_dynamic_framerate=0`). Otherwise the camera lengthens exposure in low light and drops to about 10 fps; the setting doesn't survive a reboot and other apps can turn it back on. Do **not** use `/dev/v4l/by-id/`: the RGB and IR interfaces share one by-id name and the link points at the IR camera. Write to the v4l2loopback device (`/dev/video10`).
+Inference runs on the NPU and the rest on the CPU. Both were chosen by measurement ([Inference on the NPU](#inference-on-the-npu), [Blur and blend on the CPU](#blur-and-blend-on-the-cpu)). `--infer` and `--post` select other devices for benchmarking, or for a machine without a working NPU.
 
 ### Per-frame loop (30 times a second)
 
 1. **Capture** a 1280×720 MJPG frame with OpenCV. sepiad asks for the raw JPEG and decodes it to BGR itself with `cv2.imdecode`, so decode time shows up separately from the wait for the next frame.
-2. **Preprocess:** resize to the model's input size on the CPU, 256×256 (256×144 for PP-HumanSeg). Converting BGR to RGB and scaling pixels from 0–255 to the range −1 to 1 are built into the model with OpenVINO's `PrePostProcessor`, so they run on the inference device. In a side-by-side preview on Oct 21, 2026 (`scripts/preview_scaling.py`), both scalings outlined the person equally well in good light, while in a dark room −1 to 1 did much better than 0 to 1. The TFLite model is already NHWC, so it needs no layout reorder; PP-HumanSeg takes NCHW, so the `PrePostProcessor` reorders it on the device too.
-3. **Infer** on the chosen device. The model gives 256×256×6 class scores, and a softmax built into the model turns them into the 256×256 person mask, so the device sends back one channel instead of six. On battery, the preprocessing and the softmax on the CPU took about 10 ms per frame and pushed the NPU pipeline down to 22 fps ([BENCHMARK.md](BENCHMARK.md#blur-pipeline-power-matrix-oct-22-2026)). Inference runs while the CPU blends and sends, and each frame gets the previous frame's mask ([Staying inside the time budget](#staying-inside-the-time-budget)).
-4. **Post-process the mask:** smooth it over time (`--smooth`, default `steady`). Each pixel takes in a share of the new mask in proportion to how much it changed, so the outline holds still while the person does and follows them when they move. Then shape the edge at the chosen level (`--edges`, default `crisp`). `low` feathers the model's mask. `medium` makes its edge twice as steep and feathers it less. `crisp` enlarges the mask to 640×360 first and then makes its edge four times as steep, so the outline stays sharp at full size. `high` moves the edge onto edges in the picture with a fast guided filter: the coefficients come from a 320×180 grey copy of the frame, over 5×5 windows, and are applied to a 640×360 one. The blend step then scales the weights up to 720p.
-5. **Apply effects:** blur, framing crop, face lighting ([OVERVIEW.md](OVERVIEW.md#feature-set)). The blur is a Gaussian on a 320×180 copy, 21×21 for `standard` and 5×5 for the lighter `portrait` (`--blur`), scaled back up to 720p. Each pixel goes into the blur weighted by 1 − m, so only the background is blurred and the person doesn't bleed into a halo around them, as in Meet.
+2. **Preprocess:** resize to the model's input size on the CPU, 256×256 (256×144 for PP-HumanSeg). The colour conversion and scaling run on the inference device ([Pre- and post-processing inside the model](#pre--and-post-processing-inside-the-model)).
+3. **Infer.** The device sends back one person mask. Inference runs while the CPU blends and sends, and each frame gets the previous frame's mask ([Staying inside the time budget](#staying-inside-the-time-budget)).
+4. **Post-process the mask:** smooth it over time (`--smooth`, default `steady`). Each pixel takes in a share of the new mask in proportion to how much it changed, so the outline holds still while the person does and follows them when they move. Then shape the edge at the chosen level (`--edges`, default `crisp`):
+   - `low` feathers the model's mask.
+   - `medium` makes its edge twice as steep and feathers it less.
+   - `crisp` enlarges the mask to 640×360 first and then makes its edge four times as steep, so the outline stays sharp at full size.
+   - `high` moves the edge onto edges in the picture with a fast guided filter. The coefficients come from a 320×180 grey copy of the frame, over 5×5 windows, and are applied to a 640×360 one.
+5. **Blur and blend.** The blur is a Gaussian on a 320×180 copy, 21×21 for `standard` and 5×5 for the lighter `portrait` (`--blur`), scaled back up to 720p. Each pixel goes into the blur weighted by 1 − m, so only the background is blurred and the person doesn't bleed into a halo around them, as in Meet. With blur `off`, steps 2 to 5 are skipped and the frame passes through.
 6. **Output:** send BGR straight to the virtual camera with `pyvirtualcam` (`fmt=PixelFormat.BGR`, no extra conversion).
 
-The background blend is one line of maths per pixel:
+The blend is one line of maths per pixel, where m is the mask value: 1 for the person, 0 for the background.
 
 ```latex
 \text{output} = m \cdot \text{frame} + (1 - m) \cdot \text{blurred}
 ```
 
-Here m is the mask value. Where m = 1 (person) the sharp frame shows; where m = 0 the blurred copy shows. `cv2.blendLinear` does this in one call without a float copy of the frame.
-
 ### Staying inside the time budget
 
-At 30 fps each frame has about 33 ms. The CPU-side steps (MJPEG decode, blur, blend) are likely the bottleneck, not inference. sepiad times every step, so this is measured, not guessed.
+At 30 fps each frame has about 33 ms. sepiad times every step under `--bench`. These choices keep it inside that budget:
 
 - **Cheap blur:** blur a 320×180 copy, then upscale it. A small kernel on the small copy looks like a large kernel at full size.
-- **Blend without float copies:** `cv2.blendLinear` instead of NumPy arithmetic.
-- **iGPU post-processing:** run blur and blend on `cv2.UMat` (OpenCL) if the benchmark shows it saves CPU and power.
+- **Blend without float copies:** `cv2.blendLinear` blends in one call, without a float copy of the frame.
 - **One OpenCV thread:** sepiad calls `cv2.setNumThreads(1)`. Splitting each 720p call across all 18 CPU threads cost more than it saved: on battery, one thread used 1.02 W less package power and 54% CPU instead of 129%, with blur and blend at 8.4 ms ([BENCHMARK.md](BENCHMARK.md#async-inference-and-opencv-threads-oct-22-2026)).
 - **Mask from the previous frame:** the NPU segments frame N while the CPU blends frame N with the mask of frame N−1 and sends it. No frame waits for inference; the mask trails the picture by one frame, on top of the temporal smoothing. On Oct 22, 2026 this cut latency from 66.7 to 51.1 ms mean and from 86.2 to 60.9 ms at the 95th percentile, for 0.2 to 0.4 W more package power ([BENCHMARK.md](BENCHMARK.md#mask-from-the-previous-frame-plugged-in-oct-22-2026)). An earlier trial held each frame back until its own mask arrived, which added about a frame of latency.
 
-### Running in the background
+### The webcam
 
-- **systemd user service:** `sepiad.service` starts the daemon and restarts it if it crashes.
-- **Control without restarting:** `sepiactl` sends commands to the running daemon over a Unix socket (D-Bus can come later).
-- **Camera on only during calls (v1):** run sepiad only when needed (`systemctl --user start sepiad`, or `sepiactl on/off`). Opening the camera automatically when an app reads is a later step; see [On-demand camera](#on-demand-camera).
+sepiad opens the RGB camera by its stable path, `/dev/v4l/by-path/pci-0000:00:14.0-usb-0:5:1.0-video-index0`, and requests MJPG at 1280×720, 30 fps. It doesn't use `/dev/v4l/by-id/`, because the RGB and IR interfaces share one by-id name and the link points at the IR camera.
 
-**Controls:** `sepiactl on|off`, `sepiactl blur standard|portrait|off`, `sepiactl edges low|medium|crisp|high`, `sepiactl background IMAGE`, `sepiactl frame on|off`, `sepiactl light on|off`, `sepiactl status`. sepiactl doesn't exist yet. For now sepiad has seven flags: `--model multiclass|humanseg` (default `multiclass`), `--blur standard|portrait` (default `standard`), `--edges low|medium|crisp|high` (default `crisp`), `--smooth steady|fixed` (default `steady`), `--infer NPU|GPU|CPU|none` (default `NPU`; `none` passes frames through unchanged, as the no-effects baseline), `--post cpu|gpu` (default `cpu`) and `--bench SECONDS` ([BENCHMARK.md](BENCHMARK.md#harness)).
+It also turns off `exposure_dynamic_framerate` each time the camera opens. Otherwise the camera lengthens exposure in low light and drops to about 10 fps. The setting doesn't survive a reboot, and other apps can turn it back on.
 
-### Code
+## OpenVINO
+
+OpenVINO compiles the segmentation model for the NPU, the iGPU or the CPU from the same code. `build_model` in `sepiad.py` reads the model and adds Sepia's own processing to it; `core.compile_model` then builds it for the device.
+
+### Models
+
+| `--model` | Model | Input | Loaded from | Output |
+| --- | --- | --- | --- | --- |
+| `multiclass` (default) | MediaPipe Selfie Multiclass, 16 MB | 256×256 RGB, NHWC | `.tflite`, which OpenVINO reads directly | Raw scores (logits) for six classes: background, hair, body skin, face skin, clothes, other |
+| `humanseg` (fallback) | PaddleSeg's PP-HumanSeg v2 Lite portrait model, 937,025 weights | 256×144 RGB, NCHW | OpenVINO IR, converted once from Paddle ([SETUP.md](SETUP.md), step 8) | Softmax scores for background and person |
+
+The NPU needs fixed input shapes, which both models have. MediaPipe's 250 KB selfie models contain an operation OpenVINO doesn't know, `Convolution2DTransposeBias`. `scripts/preview_models.py` gets them to load by rebuilding it as a standard transposed convolution plus a bias (a 2×2 kernel, stride 2, no padding). sepiad doesn't use those models ([below](#the-multiclass-model-with-pp-humanseg-as-the-fallback)).
+
+### Pre- and post-processing inside the model
+
+OpenVINO's `PrePostProcessor` adds these steps to the model, so they run on the inference device:
+
+- **Before the model:** convert 8-bit BGR to RGB floats and scale them from 0–255 to −1 to 1. For PP-HumanSeg it also reorders the input to NCHW.
+- **After the model:** reduce the output to one person mask. For the multiclass model this is a softmax and then 1 − P(background). For PP-HumanSeg it is the person channel.
+
+The device sends back one channel instead of six. On battery, doing this work on the CPU took about 10 ms per frame and held the NPU pipeline at 22 fps; inside the model, it reached 29 fps ([BENCHMARK.md](BENCHMARK.md#blur-pipeline-power-matrix-oct-22-2026)). `tests/test_sepiad.py` checks the result against the same maths done by hand.
+
+The −1 to 1 scaling was picked in a side-by-side preview on Oct 21, 2026 (`scripts/preview_scaling.py`). Both scalings outlined the person equally well in good light, but in a dark room −1 to 1 did much better than 0 to 1.
+
+### Compiling, caching and switching
+
+The first NPU compile of a model takes seconds. sepiad sets `CACHE_DIR` to `~/.cache/sepia`, which makes later ones near-instant.
+
+To switch models while running, a socket thread compiles the new one while the frame loop keeps using the old. The loop picks up the new model between two frames and restarts the mask smoothing. If the new model won't load, the old one stays and the client gets the error.
+
+### Overlapping inference with the CPU work
+
+sepiad uses one infer request. Each frame, the loop waits for the previous request to finish, copies its mask, and calls `start_async` with the new frame. The NPU then works while the CPU blends, sends and decodes. With the overlap, the wait for the NPU fell from 14.1 to 0.6 ms ([BENCHMARK.md](BENCHMARK.md#mask-from-the-previous-frame-plugged-in-oct-22-2026)).
+
+### Checking that the NPU does the work
+
+`/sys/class/accel/accel0/device/npu_busy_time_us` counts the time the NPU is busy. `sepiad --bench` reports its share of the run, which shows that inference really ran there. The NPU driver is pinned to the version that matches Fedora's OpenVINO; a newer one fails every compile ([SETUP.md](SETUP.md), step 2).
+
+## Running in the background
+
+### On-demand camera
+
+Browsers list Sepia Cam only while something is writing to it (a result of `exclusive_caps=1`). So sepiad always writes to it, but keeps the webcam closed until someone is watching:
+
+| State | Webcam | What Sepia Cam shows |
+| --- | --- | --- |
+| Idle | Closed, light off | A still placeholder, sent about 5 times a second |
+| An app reads Sepia Cam, or a client asks for the preview | Open | The processed picture |
+| The webcam is busy or unplugged | Retried every 2 s | A message saying that it can't be read |
+
+- **Noticing readers:** v4l2loopback queues an event (`V4L2_EVENT_PRI_CLIENT_USAGE`) when an app starts or stops streaming, also when the app crashes. sepiad waits on that event, so it doesn't have to look through other processes' open files.
+- **Linger:** the webcam stays open for 3 s after the last reader leaves, so an app that reopens the camera doesn't have to wait.
+- **One app at a time:** v4l2loopback 0.15.4 gives a second reader "Device or resource busy". Two apps can't use Sepia Cam at once, and for the same reason the preview comes from sepiad's socket.
+
+With `--bench` the camera stays open and there is no socket, so runs stay comparable.
+
+### Control socket
+
+A client sends one JSON object per line and gets one back.
+
+| Request | Reply |
+| --- | --- |
+| `{"get": true}` | The state: `blur`, `edges`, `model`, `camera` (webcam open), `app` (an app is reading), `loading` (the model being compiled) and `error` |
+| `{"set": {"blur": "portrait"}}` | The new state, or `{"error": "..."}` with nothing changed |
+| `{"preview": true}` | Raw 480×270 RGB frames, mirrored, about 15 a second, until the client hangs up |
+
+Each client gets its own thread, and preview frames are resized and sent there, so a slow client can't hold up a call. One that stops reading for 3 s is dropped, so it can't keep the webcam on.
+
+Settings are saved to `~/.config/sepia/settings.json` and used at the next start. Flags win over saved settings, `--bench` ignores them, and invalid or damaged ones fall back to the defaults.
+
+### Commands
+
+`sepiactl` has `on`, `off`, `status`, `blur off|standard|portrait`, `edges low|medium|crisp|high` and `model multiclass|humanseg`. `on` and `off` run `systemctl --user enable --now sepiad` and `disable --now`, so sepiad comes back after a login only if it was left on. To drop the blur during a call, use `sepiactl blur off`: `sepiactl off` takes the camera away from the app.
+
+`sepiad` takes `--model`, `--blur` and `--edges` with the same values, plus `--smooth steady|fixed`, `--infer NPU|GPU|CPU|none` (`none` passes frames through unchanged, as the no-effects baseline), `--post cpu|gpu` and `--bench SECONDS` ([BENCHMARK.md](BENCHMARK.md#harness)).
+
+## Code
 
 | File | What it holds |
 | --- | --- |
-| `sepiacam/sepiad.py` | The daemon: camera setup, the per-frame loop, `--bench` timing and power, and the bench.csv row. `build_model` adds the preprocessing and the person readout to the chosen model; `edge_mask` shapes the mask's edge at the chosen level; `blur_background` does the blend and takes NumPy arrays or `cv2.UMat` for the iGPU |
-| `tests/test_sepiad.py` | Checks that the built-in preprocessing and readout match doing them by hand, for both models, the blend maths, and that the CPU and iGPU paths give the same image. Also that both blur modes keep the person sharp and keep the person's colour out of the background next to them, and that higher edge levels give a narrower edge, with `high` on the picture's own edge. Run it with the venv's Python |
-| `pyproject.toml` | The `sepiacam` package and the `sepiad` command; only pyvirtualcam comes from pip |
-| `scripts/` | The input-scaling preview, `preview_models.py` (the multiclass model's mask next to the smaller models', with the rewrite of MediaPipe's `Convolution2DTransposeBias`), the model-only power benchmark, and `bench_matrix.py`, which runs `sepiad --bench` over every configuration, or over those given on its command line, with idle phases in between, and `bench_meet.py`, which measures the laptop's power in a Meet call with Meet's own blur, with Meet reading Sepia Cam, and with Sepia Cam as a passthrough. The A/V sync test is three files: `av_sync.html` records a camera and the mic in Chrome, `av_sync_video.sh` makes the phone's flash-and-beep video, and `av_offsets.py` times both in a recording |
+| `sepiacam/sepiad.py` | The daemon. `build_model` adds the processing to the chosen model, `smooth` and `edge_mask` shape the mask, and `blur_background` does the blend, on NumPy arrays or on `cv2.UMat` for the iGPU. `Readers` listens for the v4l2loopback event, and `run` is the frame loop with its idle state. Also `--bench` timing, power and the bench.csv row |
+| `sepiacam/control.py` | Settings, the state shared with the frame loop, the socket server, and `request`, the client side |
+| `sepiacam/sepiactl.py` | The `sepiactl` command |
+| `systemd/sepiad.service` | The systemd user service |
+| `tests/test_sepiad.py` | Checks the processing built into both models, the blend maths, the blur modes and edge levels, and that the CPU and iGPU paths give the same image |
+| `tests/test_control.py` | Checks settings and their file, requests over a real socket, model switching, and the preview. Needs no camera |
+| `pyproject.toml` | The `sepiacam` package and its two commands; only pyvirtualcam comes from pip |
+| `scripts/bench_*.py` | `bench_infer_power.py` measures the model alone. `bench_matrix.py` runs `sepiad --bench` over the configurations, with idle phases in between. `bench_meet.py` measures the laptop during a Meet call |
+| `scripts/preview_*.py` | Live previews for choices made by eye: `preview_scaling.py` for the input scaling, `preview_models.py` for the smaller models |
+| `scripts/av_*` | The A/V sync test: `av_sync.html` records a camera and the mic in Chrome, `av_sync_video.sh` makes the flash-and-beep video, and `av_offsets.py` times both in a recording |
+
+Run the tests with the venv's Python.
 
 ## Design decisions
 
 ### Inference on the NPU
 
-Decided Oct 22, 2026, from the model-only power benchmark ([BENCHMARK.md](BENCHMARK.md#model-only-power-oct-22-2026)). At 30 inferences per second the NPU adds 1.95 W of package power and the iGPU 5.64 W, so the NPU costs about a third as much. It is slightly slower per frame (8.7 vs 7.2 ms), but both are well inside the 33 ms budget. The CPU is ruled out because it manages only 13.8 inferences per second. With inference on the NPU, the iGPU stays free for blur and blend. `--infer GPU` and `--infer CPU` stay available for benchmarking and as fallbacks on machines without a working NPU. The full blur pipeline on battery confirmed the choice: NPU inference adds 6.19 W of package power and GPU inference 10.12 W ([BENCHMARK.md](BENCHMARK.md#blur-pipeline-power-matrix-oct-22-2026)).
+Decided Oct 22, 2026. At 30 inferences per second the NPU adds 1.95 W of package power and the iGPU 5.64 W. The NPU is slightly slower per frame (8.7 against 7.2 ms), but both fit in 33 ms. The CPU manages only 13.8 inferences per second ([BENCHMARK.md](BENCHMARK.md#model-only-power-oct-22-2026)). The full blur pipeline on battery confirmed the choice, at 6.19 W with the NPU and 10.12 W with the iGPU ([BENCHMARK.md](BENCHMARK.md#blur-pipeline-power-matrix-oct-22-2026)).
 
 ### Blur and blend on the CPU
 
-The blur pipeline power matrix of Oct 22, 2026 came out close to a tie ([BENCHMARK.md](BENCHMARK.md#blur-pipeline-power-matrix-oct-22-2026)). With inference on the NPU, blur and blend on the iGPU cut sepiad's CPU use from 128% to 51%, and package power went from +6.19 to +6.55 W, a gap near the noise of the measurement. In that comparison the CPU cores drew about the same power either way. Both runs used OpenCV's default threads. With one thread, CPU blur costs 54% CPU and +5.00 W ([BENCHMARK.md](BENCHMARK.md#async-inference-and-opencv-threads-oct-22-2026)), and in short runs the iGPU path was worse: 59.4 against 50.7 ms mean latency, 136.7 against 56.5 ms p95, and 1.16 W more package power ([BENCHMARK.md](BENCHMARK.md#mask-from-the-previous-frame-plugged-in-oct-22-2026)). The runs had no app reading Sepia Cam, and a call changes the load on both the CPU (Chrome encodes video) and the iGPU (Chrome draws it). With Meet reading Sepia Cam on Oct 23, 2026, `--post cpu` used 0.19 W less and `--post gpu` had a 6.5 ms lower p95, both about one standard deviation ([BENCHMARK.md](BENCHMARK.md#meet-comparison-and-meet-style-blur-plugged-in-oct-23-2026)). With no clear gain from the iGPU, blur and blend stay on the CPU (decided Jan 2, 2027). `--post gpu` stays available for benchmarking.
+Decided Jan 2, 2027, after three comparisons that gave the iGPU no clear gain:
+
+- **On battery, default OpenCV threads:** a near tie. The iGPU cut sepiad's CPU use from 128% to 51% but added 0.36 W ([BENCHMARK.md](BENCHMARK.md#blur-pipeline-power-matrix-oct-22-2026)).
+- **One OpenCV thread, short runs:** the iGPU was worse, with 59.4 against 50.7 ms mean latency and 1.16 W more package power ([BENCHMARK.md](BENCHMARK.md#mask-from-the-previous-frame-plugged-in-oct-22-2026)).
+- **In a Meet call:** the CPU used 0.19 W less and the iGPU had a 6.5 ms lower p95, both about one standard deviation ([BENCHMARK.md](BENCHMARK.md#meet-comparison-and-meet-style-blur-plugged-in-oct-23-2026)).
+
+`--post gpu` stays available for benchmarking.
 
 ### Edge levels and blur modes
 
-Decided Oct 23, 2026 ([BENCHMARK.md](BENCHMARK.md#blur-modes-and-edge-levels-plugged-in-oct-22-and-23-2026)). Low and medium cost the same in latency and power. Medium became the default after a live preview. High adds about 4 ms of mean latency, and its 95th percentile went over the 66 ms target (82.3 ms) at the same package power. It stays available for people who want the closest edges and accept the delay. None of the levels changed package power measurably, so they trade edge quality for latency only. Portrait blurs the same small copy as Standard with a smaller kernel and costs the same.
+None of the edge levels changed package power measurably, so they trade edge quality for latency only. Portrait blurs the same small copy as Standard with a smaller kernel and costs the same ([BENCHMARK.md](BENCHMARK.md#blur-modes-and-edge-levels-plugged-in-oct-22-and-23-2026)).
 
-Crisp was added and made the default on Oct 23, 2026 ([BENCHMARK.md](BENCHMARK.md#smaller-models-and-crisp-edges-plugged-in-oct-23-2026)). In a live preview with the multiclass model it showed no jitter and looked better than medium. A sharp outline in about the right place looked better than a soft one that tries to follow every hair, as in Meet. It costs the same as medium, with 0.4 ms more for the mask.
-
-Steady smoothing became the default on Oct 24, 2026 ([BENCHMARK.md](BENCHMARK.md#steady-mask-smoothing-plugged-in-oct-24-2026)). The fixed average moved every pixel 60% of the way to each new mask, so model noise kept the outline moving while the person sat still, and crisp edges made that easier to see. Meet's blur held still. Steady damps changes up to 0.03 to 10% and takes changes of 0.3 or more in full. Both numbers were picked by eye in a live preview. It adds 0.12 ms per frame.
+- **Crisp is the default** (Oct 23, 2026). In a live preview with the multiclass model it showed no jitter and looked better than medium: a sharp outline in about the right place beat a soft one that tries to follow every hair. It costs 0.4 ms more than medium ([BENCHMARK.md](BENCHMARK.md#smaller-models-and-crisp-edges-plugged-in-oct-23-2026)).
+- **High is opt-in.** It follows hair most closely, adds about 4 ms of mean latency, and its 95th percentile went over 66 ms in two of three runs ([BENCHMARK.md](BENCHMARK.md#meet-comparison-and-meet-style-blur-plugged-in-oct-23-2026)).
+- **Only the background is blurred** (Oct 23, 2026), as in Meet, so the person has no halo. Standard's 21×21 kernel and high's 5×5 window were picked in a live preview.
+- **Steady smoothing is the default** (Oct 24, 2026). A fixed average moved every pixel 60% of the way to each new mask, so model noise kept the outline moving while the person sat still. Steady takes in 10% of changes up to 0.03 and all of changes from 0.3 up. Both numbers were picked by eye. It adds 0.12 ms per frame ([BENCHMARK.md](BENCHMARK.md#steady-mask-smoothing-plugged-in-oct-24-2026)).
 
 ### The multiclass model, with PP-HumanSeg as the fallback
 
-Decided Oct 23, 2026 ([BENCHMARK.md](BENCHMARK.md#smaller-models-and-crisp-edges-plugged-in-oct-23-2026)). The 250 KB MediaPipe selfie models load once their custom operation, `Convolution2DTransposeBias`, is rebuilt as a standard transposed convolution plus bias (a 2×2 kernel, stride 2, no padding; `scripts/preview_models.py`). One of them, meet_1655, carries Meet's internal model name. On the NPU they are more than ten times faster than the multiclass model, but in a live preview meet_1655 lost the hand and did worse in low light than ML Kit's model, and both were less steady than PP-HumanSeg. PP-HumanSeg v2 Lite held the hand and stayed steady in both, with a looser outline than the multiclass model.
+Decided Oct 23, 2026, in live previews ([BENCHMARK.md](BENCHMARK.md#smaller-models-and-crisp-edges-plugged-in-oct-23-2026)). The multiclass model has clearly the best outline, especially with crisp edges.
 
-The multiclass model stays the default because it looks clearly better, especially with crisp edges. PP-HumanSeg is the fallback. It takes 7.73 ms on the CPU, where the multiclass model takes 52 ms, so a laptop without a working NPU or iGPU has a model that fits in a frame. It is also the lower-power choice: with the camera alone it used 0.88 W less package power, and in a Meet call 1.11 W less, about the same as Meet's own blur ([BENCHMARK.md](BENCHMARK.md#pp-humanseg-against-the-multiclass-model-in-a-meet-call-plugged-in-oct-24-2026)).
+PP-HumanSeg v2 Lite is the fallback. Its outline is looser, but it held the hand and stayed steady in good and low light. It takes 7.73 ms on the CPU, where the multiclass model takes 52 ms, so it suits a laptop without a working NPU or iGPU. It is also the low-power choice: in a Meet call it used 1.11 W less, about the same as Meet's own blur ([BENCHMARK.md](BENCHMARK.md#pp-humanseg-against-the-multiclass-model-in-a-meet-call-plugged-in-oct-24-2026)).
 
-On Oct 23, 2026 the blur moved to Meet's approach: only background pixels go into it, so the person has no halo. Standard went from 15×15 to 21×21, and high's guided filter window from 9×9 to 5×5 so that it follows hair. Both were picked in a live preview. The default's p95 stayed under 59 ms, and high's still went over 66 ms in two of three runs ([BENCHMARK.md](BENCHMARK.md#meet-comparison-and-meet-style-blur-plugged-in-oct-23-2026)).
+MediaPipe's 250 KB models were dropped. meet_1655, which carries Meet's internal model name, is more than ten times faster than the multiclass model on the NPU, but it lost the hand and did worse in low light than ML Kit's model. Both were less steady than PP-HumanSeg.
 
-### On-demand camera
+### A daemon with a socket
 
-With `exclusive_caps=1`, browsers list the loopback device only while a writer is streaming to it. So sepiad must keep writing to stay visible, yet it should open the real camera only while an app is reading. The plan:
-
-1. sepiad always holds `/dev/video10` and writes a still placeholder frame (the same buffer each time, almost free) while idle.
-2. It detects readers through v4l2loopback's client-usage event, if the installed version provides it, or by polling once a second for other processes holding `/dev/video10` open (`/proc/*/fd`).
-3. When a reader appears, it opens the real camera; when the last reader has been gone for a few seconds, it closes it, and the camera LED goes off.
-
-Verify the detection against Chrome: its sandboxed processes may hide their open files from `/proc`.
+sepiad belongs to systemd, and every client talks to it over a Unix socket. Clients can come and go during a call without touching the video, and several can connect at once. Using stdin and stdout would tie sepiad to the one program that started it.
 
 ### Framing and lighting without a second model
 

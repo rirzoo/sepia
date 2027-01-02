@@ -11,7 +11,7 @@ This laptop's hardware and how to set Fedora up for Sepia, including the workaro
 | GPU | Integrated Intel Arc graphics only, no discrete GPU |
 | Camera | USB UVC, Chicony `04f2:b7e8`. **720p30 only in MJPG**; YUYV at 720p is 10 fps. With `exposure_dynamic_framerate=1` it drops to about 10 fps in low light |
 | Camera nodes | `/dev/video0` RGB camera, `/dev/video2` IR (Windows Hello) camera. Use `/dev/v4l/by-path/pci-0000:00:14.0-usb-0:5:1.0-video-index0`; by-id points at the IR camera |
-| Virtual camera | `/dev/video10`, "Sepia Cam" (v4l2loopback 0.15.4) |
+| Virtual camera | `/dev/video10`, "Sepia Cam" (v4l2loopback 0.15.4). One app at a time can read it |
 | Kernel | 7.2.11 |
 | Python | 3.14 (system); venv at `~/.local/share/sepia/venv` with system packages visible |
 | Fedora packages | `openvino` / `openvino-plugins` / `python3-openvino` / `intel-npu-compiler` 2025.1, `intel-npu-driver` 1.16.0 (pinned; see step 2), `python3-opencv` 4.13, pyvirtualcam 0.15.0 (pip, in the venv) |
@@ -45,7 +45,7 @@ Four things must work before sepiad: the camera, the NPU driver, OpenVINO seeing
 
    ```bash
    curl -LO https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite
-   ~/.local/share/sepia/venv/bin/pip install --no-build-isolation -e .   # adds ~/.local/share/sepia/venv/bin/sepiad
+   ~/.local/share/sepia/venv/bin/pip install --no-build-isolation -e .   # adds sepiad and sepiactl to ~/.local/share/sepia/venv/bin
    ```
 4. **Virtual camera.** v4l2loopback comes from RPM Fusion free. Install the release package from `download1.rpmfusion.org`: the `mirrors.rpmfusion.org` redirector sent this laptop to a mirror that timed out. The akmod builds the kernel module on install and rebuilds it at boot after kernel updates. `exclusive_caps=1` is required, or Chrome and Firefox won't list the device. Make it load at every boot:
 
@@ -78,6 +78,20 @@ Four things must work before sepiad: the camera, the NPU driver, OpenVINO seeing
    LD_PRELOAD=/usr/lib64/libprotobuf.so.30 ~/.local/share/sepia/venv/bin/python -c "import openvino as ov; \
      m = ov.Core().read_model('model.pdmodel'); m.reshape([1, 3, 144, 256]); ov.save_model(m, 'model.xml')"
    ```
+
+## Run sepiad in the background
+
+Link `sepiactl` into a folder on your `PATH`, install the service, and turn it on. From the repo root:
+
+```bash
+ln -s ~/.local/share/sepia/venv/bin/sepiactl ~/.local/bin/
+cp systemd/sepiad.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+sepiactl on       # starts sepiad now and at every login, until sepiactl off
+sepiactl status
+```
+
+Pick "Sepia Cam" as the camera once in each app. The webcam light comes on only while an app uses it. After updating Sepia, run `systemctl --user restart sepiad`. Its log is in `journalctl --user -u sepiad`.
 
 ## Sources
 

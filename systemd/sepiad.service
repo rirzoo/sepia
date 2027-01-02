@@ -1,0 +1,10 @@
+[Unit]
+Description=Sepia camera effects daemon
+
+[Service]
+ExecStart=%h/.local/share/sepia/venv/bin/sepiad
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
