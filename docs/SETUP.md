@@ -2,6 +2,8 @@
 
 This laptop's hardware and how to set Fedora up for Sepia, including the workarounds found so far.
 
+`./install.sh` in the repo root does everything here except voice focus and the two benchmarking steps, and skips what is already done. The rest of this page explains what it does and why, for doing it by hand or finding a fault.
+
 ## This laptop (checked Oct 21, 2026)
 
 | Part | Detail |
@@ -25,13 +27,14 @@ Four things must work before sepiad: the camera, the NPU driver, OpenVINO seeing
 2. **NPU, GPU and Python packages,** all from Fedora's repos (Fedora's packages match the system Python 3.14, so no pip wheels for these):
 
    ```bash
-   sudo dnf install intel-npu-driver intel-npu-compiler openvino openvino-plugins python3-openvino \
+   sudo dnf install --setopt=install_weak_deps=False \
+                    intel-npu-driver intel-npu-compiler openvino openvino-plugins python3-openvino \
                     intel-compute-runtime python3-opencv python3-numpy
    sudo dnf downgrade intel-npu-driver-1.16.0-3.fc44   # 1.32.0 can't compile with the 2025.1 compiler
    sudo dnf versionlock add intel-npu-driver
    ```
 
-   `intel-npu-compiler` is a separate package; without it the NPU can't compile any model (`ZE_RESULT_ERROR_UNSUPPORTED_FEATURE`). Fedora 44 shipped `intel-npu-driver` 1.16.0 with OpenVINO 2025.1. A later update moved the driver to 1.32.0 but left OpenVINO and the compiler at 2025.1, and every NPU compile then fails (`Failed to create compiler executable`). So the driver is downgraded and pinned until Fedora updates OpenVINO; then remove the lock with `sudo dnf versionlock delete intel-npu-driver`. `intel-compute-runtime` provides OpenCL for the iGPU, needed by OpenVINO's GPU plugin and by `cv2.UMat`. No `render` group needed here: `/dev/accel/accel0` is already world-accessible. Fallback driver: the [xanderlent/intel-npu-driver COPR](https://copr.fedorainfracloud.org/coprs/xanderlent/intel-npu-driver).
+   On a bare Fedora 44 system this downloads 3 GB and takes 9 GB of disk space (checked Jan 2, 2027), because `openvino` requires `libopenvino-pytorch-frontend`, and through it `python3-torch` and AMD's ROCm libraries. Leaving out optional packages saves another 1 GB of download. OpenVINO from PyPI doesn't avoid this: the 2026.5.1 wheel (61 MB) ran both models on the NPU at the same speed, but only with `intel-npu-compiler` installed, and that package requires `openvino`. `intel-npu-compiler` is a separate package; without it the NPU can't compile any model (`ZE_RESULT_ERROR_UNSUPPORTED_FEATURE`). Fedora 44 shipped `intel-npu-driver` 1.16.0 with OpenVINO 2025.1. A later update moved the driver to 1.32.0 but left OpenVINO and the compiler at 2025.1, and every NPU compile then fails (`Failed to create compiler executable`). So the driver is downgraded and pinned until Fedora updates OpenVINO; then remove the lock with `sudo dnf versionlock delete intel-npu-driver`. `intel-compute-runtime` provides OpenCL for the iGPU, needed by OpenVINO's GPU plugin and by `cv2.UMat`. No `render` group needed here: `/dev/accel/accel0` is already world-accessible. Fallback driver: the [xanderlent/intel-npu-driver COPR](https://copr.fedorainfracloud.org/coprs/xanderlent/intel-npu-driver).
 3. **OpenVINO sees all three devices; OpenCV sees OpenCL.** `pyvirtualcam` is the only pip package; install it in a venv that can still see the system packages:
 
    ```bash
@@ -92,6 +95,17 @@ sepiactl status
 ```
 
 Pick "Sepia Cam" as the camera once in each app. The webcam light comes on only while an app uses it. After updating Sepia, run `systemctl --user restart sepiad`. Its log is in `journalctl --user -u sepiad`.
+
+## Quick Settings tile
+
+The tile is a GNOME Shell extension, tested on GNOME 50.7. Link it from the repo root, then log out and in, since GNOME on Wayland finds new extensions only at login:
+
+```bash
+ln -s "$PWD/extension/sepia@rirzoo" ~/.local/share/gnome-shell/extensions/
+gnome-extensions enable sepia@rirzoo   # after logging back in
+```
+
+After changing the extension's code, log out and in again. Its errors are in `journalctl --user -b _COMM=gnome-shell`.
 
 ## Sources
 

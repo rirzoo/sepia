@@ -3,6 +3,7 @@ name = "sepiacam"
 version = "0.1.0"
 description = "Camera effects for Linux: background blur on the NPU, written to a virtual camera"
 requires-python = ">=3.12"
+license = "MIT"
 # OpenVINO, OpenCV and NumPy come from the distribution's packages (docs/SETUP.md), not pip
 dependencies = ["pyvirtualcam"]
 
