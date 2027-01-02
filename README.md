@@ -9,11 +9,11 @@ Oct 21, 2026 · @Romir Zadoo
 | Sepia | The project |
 | `sepiacam` | The package (`pip install sepiacam`, `import sepiacam`) |
 | `sepiad` | The background daemon that runs the camera pipeline, as a systemd user service; `sepiad --bench` produces the benchmark data |
-| `sepiactl` | The command that controls the running daemon (`sepiactl blur on`) |
+| `sepiactl` | The command that controls the running daemon (`sepiactl blur portrait`) |
 
 ## Status
 
-Background blur is finished. sepiad runs the model on the NPU and the blur on the CPU, at about 30 fps, and writes the result to the "Sepia Cam" virtual camera. Blur comes in Standard and a lighter Portrait, with four edge levels. In a Meet call, the default model uses about 1 W more than Meet's own blur. The low-power model uses about the same as Meet's ([BENCHMARK.md](docs/BENCHMARK.md#pp-humanseg-against-the-multiclass-model-in-a-meet-call-plugged-in-oct-24-2026)). sepiad still has to be started from a terminal. Next come sepiactl and a systemd service, then a GNOME tray app with a live preview. See [ROADMAP.md](docs/ROADMAP.md#next-steps).
+Background blur is finished. sepiad runs the model on the NPU and the blur on the CPU, at about 30 fps, and writes the result to the "Sepia Cam" virtual camera. Blur comes in Standard and a lighter Portrait, with four edge levels. In a Meet call, the default model uses about 1 W more than Meet's own blur. The low-power model uses about the same as Meet's ([BENCHMARK.md](docs/BENCHMARK.md#pp-humanseg-against-the-multiclass-model-in-a-meet-call-plugged-in-oct-24-2026)). sepiad runs as a systemd service and opens the webcam only while an app reads Sepia Cam, and sepiactl changes its settings. Next comes a GNOME tray app with a live preview. See [ROADMAP.md](docs/ROADMAP.md#next-steps).
 
 ## Docs
 

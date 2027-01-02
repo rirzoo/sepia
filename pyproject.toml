@@ -8,6 +8,7 @@ dependencies = ["pyvirtualcam"]
 
 [project.scripts]
 sepiad = "sepiacam.sepiad:main"
+sepiactl = "sepiacam.sepiactl:main"
 
 [tool.setuptools]
 packages = ["sepiacam"]

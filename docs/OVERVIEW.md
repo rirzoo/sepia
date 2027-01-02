@@ -8,7 +8,7 @@ Linux has no system-wide camera effects, and the effects that do exist cost CPU 
 
 - **Effects are per-app and uneven.** Google Meet in Chrome has its own blur and background replacement; WhatsApp Web has none; no browser app offers automatic framing or face lighting. Each app that does offer effects runs its own model on the CPU or GPU.
 - **Nothing on Linux does what Windows Studio Effects does**: one camera, effects applied once, available to every app. Even on Windows, Microsoft now requires a Copilot+ PC with an NPU over 40 TOPS for the full set ([Microsoft](https://support.microsoft.com/en-us/windows/ai/ai-features/windows-studio-effects)).
-- **The hardware for cheap inference sits unused.** The Core Ultra 5 125H has an NPU (NPU 3720, about 11 TOPS) that works on Linux through Intel's driver and OpenVINO, but no desktop app uses it for the camera. For inference alone it does: on this laptop the NPU uses about a third of the iGPU's power ([BENCHMARK.md](BENCHMARK.md#model-only-power-oct-22-2026)). Whether the whole pipeline saves power is what the project measures next.
+- **The hardware for cheap inference sits unused.** The Core Ultra 5 125H has an NPU (NPU 3720, about 11 TOPS) that works on Linux through Intel's driver and OpenVINO, but no desktop app uses it for the camera. On this laptop, inference on the NPU uses about a third of the iGPU's power ([BENCHMARK.md](BENCHMARK.md#model-only-power-oct-22-2026)), and the whole blur pipeline about 40% less than with inference on the iGPU ([BENCHMARK.md](BENCHMARK.md#blur-pipeline-power-matrix-oct-22-2026)).
 
 ## Goal
 
@@ -19,7 +19,7 @@ One always-available virtual camera with background blur, framing and lighting t
 ## Constraints
 
 - Runs on Fedora, without a full OBS window open all day
-- **Uses less power than Meet's own blur.** This is the bar the project must clear. If sepiad costs more, it still wins on WhatsApp Web and on framing/lighting, but the core claim fails.
+- **Uses no more power than Meet's own blur.** Measured in a call on Oct 24, 2026, the low-power model meets this, at 2.09 W against 2.25 W for Meet. The default model doesn't, at 3.20 W; it stays the default for its better outline ([BENCHMARK.md](BENCHMARK.md#pp-humanseg-against-the-multiclass-model-in-a-meet-call-plugged-in-oct-24-2026))
 - 30 fps at 720p, adding at most 20 ms of delay on average and one frame (33 ms) at the 95th percentile, so the picture doesn't fall noticeably behind the sound ([ARCHITECTURE.md](ARCHITECTURE.md#latency-and-lip-sync))
 
 ## Proposed solution
@@ -40,7 +40,7 @@ A background daemon, sepiad, reads the real webcam and runs a segmentation model
 
 ## Feature set
 
-Sepia builds three camera effects on one shared segmentation pass per frame: blur first, then framing and portrait light after the tray app. Voice focus comes free from EasyEffects. Eye contact and creative filters are out of scope.
+Sepia builds three camera effects on one shared segmentation pass per frame: blur first, then framing and exposure adjustment after the tray app. Voice focus comes free from EasyEffects. Eye contact and creative filters are out of scope.
 
 | Priority | Studio Effect | What it does | Linux implementation | Runs on | Difficulty |
 | --- | --- | --- | --- | --- | --- |
@@ -51,6 +51,6 @@ Sepia builds three camera effects on one shared segmentation pass per frame: blu
 | Skip | Eye contact (Standard / Teleprompter) | Redraws eyes to look at the camera | Needs a gaze-redirection model; no good open one ready | – | Hard |
 | Skip | Creative filters | Stylised looks (illustrated, watercolour) | Style-transfer models; heavy | NPU | Hard |
 
-**Edge sharpness:** the blur's edge comes in three levels, low, medium and high, so users can choose softer or sharper edges. Low and medium cost the same, and medium is the default. High follows hair and shoulders more closely and adds about 4 ms of latency. Measured power was the same for all three ([ARCHITECTURE.md](ARCHITECTURE.md#edge-levels-and-blur-modes)).
+**Edge sharpness:** the blur's edge comes in four levels, low, medium, crisp and high, so users can choose softer or sharper edges. Crisp is the default and costs about the same as low and medium. High follows hair and shoulders more closely and adds about 4 ms of latency. Measured power was the same for all four ([ARCHITECTURE.md](ARCHITECTURE.md#edge-levels-and-blur-modes)).
 
 **Not a Studio Effect:** whole-image exposure, white balance and contrast come from the camera. This laptop's USB camera handles them in firmware. If needed, sepiad adds a brightness-normalisation step before inference.

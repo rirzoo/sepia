@@ -4,14 +4,14 @@ Where Sepia is going, what could go wrong, what's still unknown, and what's next
 
 The project grows in four levels; the focus is Levels 1 and 2, which are small enough to finish and produce a polished tool plus real Linux NPU/iGPU/CPU benchmark data.
 
-## Level 1: Personal tool plus benchmark (focus)
+## Level 1: Personal tool plus benchmark (done Jan 2, 2027)
 
 **Scope:** About 500–700 lines of Python, including sepiad and sepiactl. Works on this laptop.
 
 1. Setup checks pass ([SETUP.md](SETUP.md), prerequisites 1–4).
 2. Blur-only pipeline with `--infer`, `--post` and `--bench`. This gives both the core of v1 and the benchmark harness.
 3. Run the benchmark matrix and baselines ([BENCHMARK.md](BENCHMARK.md)); choose default devices from the data.
-4. Blur modes and edge levels ([OVERVIEW.md](OVERVIEW.md#feature-set)): Standard and a lighter Portrait blur, and edges at low, medium or high ([ARCHITECTURE.md](ARCHITECTURE.md#edge-levels-and-blur-modes)).
+4. Blur modes and edge levels ([OVERVIEW.md](OVERVIEW.md#feature-set)): Standard and a lighter Portrait blur, and edges at low, medium, crisp or high ([ARCHITECTURE.md](ARCHITECTURE.md#edge-levels-and-blur-modes)).
 5. `sepiactl` talks to the daemon over a Unix socket. `sepiad` runs as a systemd user service and opens the camera only while an app reads Sepia Cam ([ARCHITECTURE.md](ARCHITECTURE.md#on-demand-camera)).
 
 **Done when:** Meet and WhatsApp Web show "Sepia Cam" at a steady 30 fps; its added delay is measured against the target, with any miss recorded ([ARCHITECTURE.md](ARCHITECTURE.md#latency-and-lip-sync)); sepiactl controls the running service; the benchmark table is recorded; and sepiad's power with Meet's blur off is compared against Meet's own blur, whichever way the result goes.
@@ -20,9 +20,9 @@ The project grows in four levels; the focus is Levels 1 and 2, which are small e
 
 **Scope:** Builds on Level 1 so others can install and use it.
 
-- **Tray app:** a GNOME top-bar menu with a live preview, an on/off switch, and blur, edges and model settings. It talks to sepiad the same way sepiactl does
+- **Tray app:** a tile in GNOME's Quick Settings with an on/off switch, and a menu with a live preview and the blur, edges and model settings. It talks to sepiad the same way sepiactl does
 - **Automatic framing:** a smoothed crop window from the mask's person box, after the tray app
-- **Portrait light:** brightens the mask's face-skin region, after the tray app
+- **Exposure adjustment:** brightens the picture in poor light, after automatic framing. Whether it covers the face only (portrait light) or the whole picture is still to be decided
 - **Hardware detection:** pick the camera node automatically; use the measured default devices, falling back to whatever device exists; support USB and IPU6/MIPI cameras
 - **Packaging:** a COPR/RPM first, then Flatpak and AUR
 - **Benchmarks:** `sepiad --bench` runnable by anyone, so results from other laptops can be collected
@@ -48,12 +48,12 @@ With the full blur pipeline on battery, NPU inference adds 6.19 W of package pow
 - **Darker image at a fixed 30 fps.** With dynamic frame rate off, exposure is capped at 33 ms, so the picture is darker in low light (mean brightness 82/255 in an evening room). Portrait light and the brightness-normalisation step compensate. The mask also holds up much better in a dark room with −1 to 1 input scaling than with 0 to 1.
 - **Mask lag vs flicker.** Temporal smoothing stops flicker but can make edges trail fast movement. Since Oct 24, 2026 the default, steady smoothing, damps small changes and takes large ones at once, so in a live preview the outline held still like Meet's and kept up with movement ([ARCHITECTURE.md](ARCHITECTURE.md#edge-levels-and-blur-modes)). Its two settings were picked by eye and may need tuning in other light.
 - **v4l2loopback on new kernels.** The akmod sometimes lags new kernel releases (this laptop runs 7.2); a kernel update can temporarily remove the virtual camera.
+- **One app at a time.** v4l2loopback lets only one app read Sepia Cam; a second gets "Device or resource busy". Level 3's PipeWire camera would remove the limit.
 - **Noisy power readings.** Battery `power_now` swung between 5.4 and 11.0 W at idle, so measurements use the chip's RAPL counters instead, with alternating idle phases to cancel background load. The counters are root-only and have to be opened again after every reboot ([SETUP.md](SETUP.md), step 6).
 
 ## Open questions
 
 - Can the edges get as sharp as Meet's? Meet's HD model takes 512×288 input. Sepia's squeezes the frame into 256×256, so one mask pixel covers about 5×3 frame pixels.
-- Which on-demand detection works with Chrome: the v4l2loopback event or `/proc` polling?
 
 ## Next steps
 
@@ -78,6 +78,6 @@ With the full blur pipeline on battery, NPU inference adds 6.19 W of package pow
 - [x] Try smaller models: the 250 KB MediaPipe models load after a rewrite but lose the hand; PP-HumanSeg v2 Lite becomes the fallback (`--model humanseg`), and the new `crisp` edges the default ([ARCHITECTURE.md](ARCHITECTURE.md#the-multiclass-model-with-pp-humanseg-as-the-fallback))
 - [x] Measure PP-HumanSeg against the multiclass model in a Meet call: it adds 2.09 W, 1.11 W less than the multiclass model and about the same as Meet's blur ([BENCHMARK.md](BENCHMARK.md#pp-humanseg-against-the-multiclass-model-in-a-meet-call-plugged-in-oct-24-2026))
 - [x] Make the mask as steady as Meet's: `--smooth steady`, the new default, holds the outline still while the person is still and follows them when they move, for 0.12 ms per frame ([BENCHMARK.md](BENCHMARK.md#steady-mask-smoothing-plugged-in-oct-24-2026))
-- [ ] Add sepiactl, the systemd user service and the on-demand camera, which closes Level 1
+- [x] Add sepiactl, the systemd user service and the on-demand camera, which closes Level 1: the webcam opens when an app reads Sepia Cam and closes 3 s after it stops, and the cost per frame is unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#on-demand-camera), [BENCHMARK.md](BENCHMARK.md#control-socket-and-on-demand-camera-on-power-saver-jan-2-2027))
 - [ ] Add the GNOME tray app with a live preview
-- [ ] Add automatic framing, then portrait light
+- [ ] Add automatic framing, then exposure adjustment
