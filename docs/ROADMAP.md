@@ -20,11 +20,11 @@ The project grows in four levels; the focus is Levels 1 and 2, which are small e
 
 **Scope:** Builds on Level 1 so others can install and use it.
 
-- **Tray app:** a tile in GNOME's Quick Settings with an on/off switch, and a menu with a live preview and the blur, edges and model settings. It talks to sepiad the same way sepiactl does
+- **Tray app (done):** a tile in GNOME's Quick Settings with an on/off switch, and a menu with a live preview and the blur, edges and model settings. It talks to sepiad the same way sepiactl does
 - **Automatic framing:** a smoothed crop window from the mask's person box, after the tray app
 - **Exposure adjustment:** brightens the picture in poor light, after automatic framing. Whether it covers the face only (portrait light) or the whole picture is still to be decided
-- **Hardware detection:** pick the camera node automatically; use the measured default devices, falling back to whatever device exists; support USB and IPU6/MIPI cameras
-- **Packaging:** a COPR/RPM first, then Flatpak and AUR
+- **Hardware detection:** use the measured default devices, falling back to whatever device exists; support USB and IPU6/MIPI cameras
+- **Packaging:** `install.sh` sets up Fedora for now; next a COPR/RPM, then Flatpak and AUR
 - **Benchmarks:** `sepiad --bench` runnable by anyone, so results from other laptops can be collected
 - **Tests and docs:** install guide, troubleshooting for the camera and NPU driver
 
@@ -79,5 +79,6 @@ With the full blur pipeline on battery, NPU inference adds 6.19 W of package pow
 - [x] Measure PP-HumanSeg against the multiclass model in a Meet call: it adds 2.09 W, 1.11 W less than the multiclass model and about the same as Meet's blur ([BENCHMARK.md](BENCHMARK.md#pp-humanseg-against-the-multiclass-model-in-a-meet-call-plugged-in-oct-24-2026))
 - [x] Make the mask as steady as Meet's: `--smooth steady`, the new default, holds the outline still while the person is still and follows them when they move, for 0.12 ms per frame ([BENCHMARK.md](BENCHMARK.md#steady-mask-smoothing-plugged-in-oct-24-2026))
 - [x] Add sepiactl, the systemd user service and the on-demand camera, which closes Level 1: the webcam opens when an app reads Sepia Cam and closes 3 s after it stops, and the cost per frame is unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#on-demand-camera), [BENCHMARK.md](BENCHMARK.md#control-socket-and-on-demand-camera-on-power-saver-jan-2-2027))
-- [ ] Add the GNOME tray app with a live preview
+- [x] Add the GNOME tray app with a live preview: a Quick Settings tile with blur, edges and model settings ([ARCHITECTURE.md](ARCHITECTURE.md#quick-settings-tile))
+- [x] Make Sepia installable with one script, `install.sh`, and have sepiad find the webcam itself
 - [ ] Add automatic framing, then exposure adjustment
