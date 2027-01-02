@@ -81,4 +81,5 @@ With the full blur pipeline on battery, NPU inference adds 6.19 W of package pow
 - [x] Add sepiactl, the systemd user service and the on-demand camera, which closes Level 1: the webcam opens when an app reads Sepia Cam and closes 3 s after it stops, and the cost per frame is unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#on-demand-camera), [BENCHMARK.md](BENCHMARK.md#control-socket-and-on-demand-camera-on-power-saver-jan-2-2027))
 - [x] Add the GNOME tray app with a live preview: a Quick Settings tile with blur, edges and model settings ([ARCHITECTURE.md](ARCHITECTURE.md#quick-settings-tile))
 - [x] Make Sepia installable with one script, `install.sh`, and have sepiad find the webcam itself
+- [ ] Bring the 9 GB install size down, then support Ubuntu. Most of the size is PyTorch and ROCm. Fedora's `openvino` package requires them, but Sepia doesn't use them. Reported to Fedora on Jan 2, 2027 ([bug 2610281](https://bugzilla.redhat.com/show_bug.cgi?id=2610281))
 - [ ] Add automatic framing, then exposure adjustment
