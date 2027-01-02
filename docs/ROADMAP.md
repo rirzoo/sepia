@@ -24,7 +24,7 @@ The project grows in four levels; the focus is Levels 1 and 2, which are small e
 - **Automatic framing:** a smoothed crop window from the mask's person box, after the tray app
 - **Exposure adjustment:** brightens the picture in poor light, after automatic framing. Whether it covers the face only (portrait light) or the whole picture is still to be decided
 - **Hardware detection:** use the measured default devices, falling back to whatever device exists; support USB and IPU6/MIPI cameras
-- **Packaging:** `install.sh` sets up Fedora for now; next a COPR/RPM, then Flatpak and AUR
+- **Packaging:** `install.sh` sets up Fedora, and experimentally Ubuntu 26.04; next a COPR/RPM, then Flatpak and AUR
 - **Benchmarks:** `sepiad --bench` runnable by anyone, so results from other laptops can be collected
 - **Tests and docs:** install guide, troubleshooting for the camera and NPU driver
 
@@ -81,4 +81,7 @@ With the full blur pipeline on battery, NPU inference adds 6.19 W of package pow
 - [x] Add sepiactl, the systemd user service and the on-demand camera, which closes Level 1: the webcam opens when an app reads Sepia Cam and closes 3 s after it stops, and the cost per frame is unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#on-demand-camera), [BENCHMARK.md](BENCHMARK.md#control-socket-and-on-demand-camera-on-power-saver-jan-2-2027))
 - [x] Add the GNOME tray app with a live preview: a Quick Settings tile with blur, edges and model settings ([ARCHITECTURE.md](ARCHITECTURE.md#quick-settings-tile))
 - [x] Make Sepia installable with one script, `install.sh`, and have sepiad find the webcam itself
+- [x] Add experimental Ubuntu 26.04 support to `install.sh`, tested in a container ([SETUP.md](SETUP.md#ubuntu-2604-experimental))
+- [ ] Test Sepia on a real Ubuntu laptop: virtual camera, service, tile and Secure Boot
+- [ ] Bring the 9 GB install size on Fedora down. Most of the size is PyTorch and ROCm. Fedora's `openvino` package requires them, but Sepia doesn't use them. Reported to Fedora on Jan 2, 2027 ([bug 2610281](https://bugzilla.redhat.com/show_bug.cgi?id=2610281))
 - [ ] Add automatic framing, then exposure adjustment

@@ -379,3 +379,17 @@ The work per frame is the same. In this profile the processing takes up nearly a
 | Longest gap when the model changes | 114 ms |
 | Preview during a call | 16.3 fps, with the app still getting 27.7 fps (28.4 without the preview) |
 | Webcam back after another program releases it | 2.39 s |
+
+### Intel's NPU driver releases on Ubuntu 26.04 (Jan 2, 2027)
+
+Jan 2, 17:04 to 17:17 IST, in an Ubuntu 26.04 container on this laptop. The container had access to the real NPU, and the host ran Fedora's kernel 7.3.11 and Fedora's NPU firmware. Each of Intel's driver releases was installed with its own compiler package and tested with OpenVINO 2026.5.1 and 2025.4.1 from PyPI. Each run took one fixed random image, compared the NPU's output with the CPU's, and then timed 50 inferences. No camera and no power numbers; the power profile wasn't recorded, so the times compare only with each other.
+
+| Intel driver | Multiclass | PP-HumanSeg |
+| --- | --- | --- |
+| 1.16.0 | 13.2 to 13.4 ms, within 0.002 of the CPU | 4.4 ms, within 0.001 of the CPU |
+| 1.19.0, 1.24.0, 1.28.0 | 13.3 to 13.8 ms, within 0.002 of the CPU | 6.3 to 6.7 ms, but the output contains NaN |
+| 1.30.0, 1.32.0, 1.32.1, 1.33.0, 1.35.0, 1.38.0 | doesn't compile (`ZE_RESULT_ERROR_INVALID_ARGUMENT`) | 6.3 to 6.6 ms, but the output contains NaN |
+
+Both OpenVINO versions gave the same result with every driver. 1.39.1, tested separately, fails like 1.38.0. There the compiler stops in its `UnrollDistributedOps` pass on the multiclass model, and all 36,864 output values of PP-HumanSeg are NaN.
+
+**Decision:** Ubuntu gets driver 1.16.0, the version already pinned on Fedora.

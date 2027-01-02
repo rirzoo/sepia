@@ -1,6 +1,6 @@
 # Setup
 
-This laptop's hardware and how to set Fedora up for Sepia, including the workarounds found so far.
+This laptop's hardware and how to set Fedora up for Sepia, including the workarounds found so far. [Ubuntu 26.04](#ubuntu-2604-experimental) has its own section.
 
 `./install.sh` in the repo root does everything here except voice focus and the two benchmarking steps, and skips what is already done. The rest of this page explains what it does and why, for doing it by hand or finding a fault.
 
@@ -81,6 +81,15 @@ Four things must work before sepiad: the camera, the NPU driver, OpenVINO seeing
    LD_PRELOAD=/usr/lib64/libprotobuf.so.30 ~/.local/share/sepia/venv/bin/python -c "import openvino as ov; \
      m = ov.Core().read_model('model.pdmodel'); m.reshape([1, 3, 144, 256]); ov.save_model(m, 'model.xml')"
    ```
+
+## Ubuntu 26.04 (experimental)
+
+`./install.sh` also runs on Ubuntu 26.04. It was tested in an Ubuntu container on this laptop (Jan 2, 2027), with the real NPU but with Fedora's kernel and NPU firmware. The virtual camera, the service, the tile and Secure Boot haven't been tested on a real Ubuntu system. Only these parts differ from Fedora:
+
+- **NPU driver.** Ubuntu doesn't package one, so the script downloads `intel-level-zero-npu` and `intel-driver-compiler-npu` 1.16.0 from [Intel's releases](https://github.com/intel/linux-npu-driver/releases/tag/v1.16.0) and checks their SHA-256. Intel built them for Ubuntu 24.04, and they install on 26.04 without changes. With the newer releases tested, one or both models fail ([BENCHMARK.md](BENCHMARK.md#intels-npu-driver-releases-on-ubuntu-2604-jan-2-2027)).
+- **NPU firmware and access.** The firmware is in Ubuntu's `linux-firmware`, so Intel's `intel-fw-npu` isn't installed. Ubuntu's udev rules give the logged-in user access to `/dev/accel/accel0`.
+- **OpenVINO.** Version 2026.5.1 from PyPI goes into Sepia's venv. It doesn't need PyTorch, and it reads the Paddle model without the protobuf preload from step 8.
+- **Virtual camera.** `v4l2loopback-dkms` comes from Ubuntu and needs the headers of the running kernel. With Secure Boot on, enrol the key it is signed with: `sudo update-secureboot-policy --enroll-key`, then restart.
 
 ## Run sepiad in the background
 

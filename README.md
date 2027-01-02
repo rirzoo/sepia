@@ -42,10 +42,10 @@ The devices were chosen by measurement. The model uses about a third of the powe
 
 ## Requirements
 
-- Fedora 44. Other distributions need the steps in [SETUP.md](docs/SETUP.md) done by hand, and are untested
+- Fedora 44, or Ubuntu 26.04 as an experiment: the installer and both models were tested there in a container, but nobody has run Sepia on a real Ubuntu laptop yet. Other distributions need the steps in [SETUP.md](docs/SETUP.md) done by hand, and are untested
 - An Intel Core Ultra processor, for its NPU. Sepia has been tested on a Core Ultra 5 125H
 - A webcam that offers MJPG at 1280×720, as most USB and built-in ones do. IPU6/MIPI cameras aren't supported yet
-- Up to 3 GB to download and 9 GB of disk space, mostly because Fedora's OpenVINO packages require PyTorch
+- On Fedora, up to 3 GB to download and 9 GB of disk space, mostly because its OpenVINO packages require PyTorch. On Ubuntu, about 560 MB and 2 GB
 - GNOME 50 for the Quick Settings tile. Without it, `sepiactl` does the same
 
 ## Install
@@ -60,8 +60,8 @@ Then log out and back in once, so that GNOME finds the tile, and pick "Sepia Cam
 
 Run the script as your own user. It asks for your password for the system parts, and you can run it again at any time, because it skips what is already done. It sets up:
 
-1. **System packages:** OpenVINO, the NPU driver and OpenCV, from Fedora. It holds the NPU driver at 1.16.0, because newer ones don't work with Fedora's OpenVINO 2025.1.
-2. **The virtual camera:** the v4l2loopback kernel module from RPM Fusion, loaded at every start.
+1. **System packages:** OpenVINO, the NPU driver and OpenCV. On Fedora they are Fedora's own, with the NPU driver held at 1.16.0, because newer ones don't work with Fedora's OpenVINO 2025.1. On Ubuntu the same driver version comes from Intel's GitHub releases and OpenVINO from PyPI.
+2. **The virtual camera:** the v4l2loopback kernel module, from RPM Fusion or Ubuntu, loaded at every start.
 3. **Sepia,** in its own Python environment in `~/.local/share/sepia`.
 4. **The two models,** about 20 MB to download, checked against known checksums.
 5. **The background service,** which starts at login as long as Sepia is switched on.
@@ -204,7 +204,7 @@ Sepia is named after the cuttlefish genus. Cuttlefish change how their surroundi
 | --- | --- |
 | [OVERVIEW.md](docs/OVERVIEW.md) | The problem, goal, constraints, alternatives considered, and the feature set |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | How Sepia works: the pipeline, OpenVINO, the on-demand camera, the code map, and design decisions |
-| [SETUP.md](docs/SETUP.md) | This laptop's hardware and the Fedora setup steps, including the known workarounds |
+| [SETUP.md](docs/SETUP.md) | This laptop's hardware and the setup steps for Fedora and Ubuntu, including the known workarounds |
 | [BENCHMARK.md](docs/BENCHMARK.md) | How devices are compared (baselines, matrix, metrics, method) and the results so far |
 | [ROADMAP.md](docs/ROADMAP.md) | Levels 1–4, risks, open questions and next steps |
 

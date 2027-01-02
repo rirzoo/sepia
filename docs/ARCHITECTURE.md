@@ -213,7 +213,7 @@ Clicking the tile turns sepiad on or off, with the same systemd commands as `sep
 | `systemd/sepiad.service` | The systemd user service |
 | `tests/test_sepiad.py` | Checks the processing built into both models, the blend maths, the blur modes and edge levels, and that the CPU and iGPU paths give the same image |
 | `tests/test_control.py` | Checks settings and their file, requests over a real socket, model switching, and the preview. Needs no camera |
-| `install.sh` | Installs or updates everything on Fedora; each step does nothing if it is already done |
+| `install.sh` | Installs or updates everything on Fedora or Ubuntu 26.04; each step does nothing if it is already done |
 | `pyproject.toml` | The `sepiacam` package and its two commands; only pyvirtualcam comes from pip |
 | `scripts/bench_*.py` | `bench_infer_power.py` measures the model alone. `bench_matrix.py` runs `sepiad --bench` over the configurations, with idle phases in between. `bench_meet.py` measures the laptop during a Meet call |
 | `scripts/preview_*.py` | Live previews for choices made by eye: `preview_scaling.py` for the input scaling, `preview_models.py` for the smaller models |
